@@ -1,0 +1,132 @@
+namespace bloodymoq
+
+const SECOND_NS: u64 = 1_000_000_000
+const TWO: str = r#"{"version":"draft-02","tracks":[{"name":"v","packaging":"loc","role":"video","codec":"avc1.64001E","width":640,"height":360},{"name":"a","packaging":"loc","role":"audio","codec":"mp4a.40.2"}]}"#
+
+fn asked(mut l: Listing) -> Vec<Ask> {
+    let out: Vec<Ask> = []
+    while l.next() is .Some(a) { out.push(a) }
+    out
+}
+
+/// One that has connected, sent its first words and had the server's SETUP.
+fn connected() -> Listing {
+    let l = Listing.new("https://relay.test:4433/moq", "live/x", 0)
+    let _ = asked(mut l)
+    l.ready("moqt-22", 0)
+    let _ = asked(mut l)
+    let control = l.incoming(false)
+    l.arrive(control, [0xaf, 0, 0, 0], false, 0)
+    l
+}
+
+/// The answer to SUBSCRIBE, which gives the catalog the alias 0.
+const AGREED: [u8; 5] = [0x04, 0, 2, 0, 0]
+
+/// A stream with the catalog on it.
+fn catalog_stream(text: str) -> Vec<u8> {
+    let n = text.len()
+    let data: Vec<u8> = [0x59, 0, 0, 0x80, 0, 0, 0x80 | (n >> 8).to_u8(), (n & 0xff).to_u8()]
+    data.push_bytes(text)
+    data
+}
+
+test "an address the browser cannot use is refused before connecting" {
+    for (url, broadcast, why) in [
+        ("moqt://relay.test", "live/x", "a browser can only use https:// addresses"),
+        ("relay.test", "live/x", "the URL must start with moqt:// or https://"),
+        ("https://relay.test/moq", "", "the broadcast must be like live/stream1"),
+    ] {
+        let l = Listing.new(url, broadcast, 0)
+        assert asked(mut l) == [Ask.Say { text: why.clone(), bad: true }]
+        assert l.is_over()
+    }
+}
+
+test "it connects, and speaks only once connected" {
+    let l = Listing.new("https://relay.test:4433/moq#here", "live/x", 0)
+    let first = asked(mut l)
+    assert first.len() == 2 && first[0] is .Say { bad, .. } && !bad
+    assert first[1] == .Connect { url: "https://relay.test:4433/moq", protocol: "moqt-22" }
+    l.ready("moqt-22", 0)
+    let then = asked(mut l)
+    // SETUP on a stream of our own, and SUBSCRIBE on one that goes both ways.
+    assert then.len() == 2
+    assert then[0] == .Open { id: 2, both_ways: false, bytes: [0xaf, 0, 0, 0] }
+    assert then[1] is .Open { id, both_ways, .. } && id == 0 && both_ways
+}
+
+test "a server that does not agree to the draft is left" {
+    let l = Listing.new("https://relay.test/moq", "live/x", 0)
+    let _ = asked(mut l)
+    l.ready("", 0)
+    let then = asked(mut l)
+    assert then.len() == 2 && then[0] is .Close { .. } && then[1] is .Say { bad, .. } && bad
+    assert l.is_over()
+}
+
+test "streams are numbered as QUIC numbers them" {
+    let l = connected()
+    assert l.incoming(false) == 7 && l.incoming(true) == 1 && l.incoming(true) == 5 && l.incoming(false) == 11
+}
+
+test "the catalog's tracks are listed, and then it leaves" {
+    let l = connected()
+    l.arrive(0, AGREED, false, 0)
+    let id = l.incoming(false)
+    let data = catalog_stream(TWO)
+    // It may come in pieces.
+    l.arrive(id, data[..20], false, 0)
+    assert asked(mut l).len() == 0 && !l.is_over()
+    l.arrive(id, data[20..], true, 0)
+    assert asked(mut l) == [
+        Ask.Close { code: 0, why: "" },
+        Ask.Say { text: "live/x has 2 tracks", bad: false },
+        Ask.Track { text: "v: video, avc1.64001E, 640x360, loc" },
+        Ask.Track { text: "a: audio, mp4a.40.2, loc" },
+    ]
+    assert l.is_over()
+}
+
+test "nothing is asked or said after the end" {
+    let l = connected()
+    l.closed(7, "", 0)
+    assert asked(mut l) == [Ask.Say { text: "the server closed the connection (code 7)", bad: true }]
+    l.failed("again", 0)
+    l.arrive(3, [1, 2, 3], true, 0)
+    l.tick(60 * SECOND_NS)
+    assert asked(mut l).len() == 0
+}
+
+test "a server that breaks the rules is left" {
+    let l = connected()
+    l.arrive(l.incoming(false), [0x0f], false, 0)
+    let then = asked(mut l)
+    assert then.len() == 2 && then[0] is .Close { code, .. } && code != 0
+    assert then[1] is .Say { text, bad } && bad && text.starts_with("the server broke a rule")
+}
+
+test "it does not wait for ever" {
+    let l = connected()
+    assert l.deadline() == 10 * SECOND_NS
+    l.tick(10 * SECOND_NS - 1)
+    assert !l.is_over()
+    l.tick(10 * SECOND_NS)
+    assert l.is_over()
+    assert asked(mut l)[1] == .Say { text: "no catalog came in time. Is anything being published as live/x?", bad: true }
+
+    let silent = Listing.new("https://relay.test/moq", "live/x", 0)
+    let _ = asked(mut silent)
+    silent.tick(10 * SECOND_NS)
+    assert asked(mut silent)[1] == .Say { text: "the server does not answer", bad: true }
+}
+
+test "after the server announces the end, the catalog may still come for two seconds" {
+    let l = connected()
+    l.arrive(0, AGREED, false, 0)
+    l.arrive(0, [0x0b, 0, 3, 2, 1, 0], false, SECOND_NS)
+    assert !l.is_over() && l.deadline() == 3 * SECOND_NS
+    l.tick(3 * SECOND_NS)
+    let then = asked(mut l)
+    assert then[then.len() - 1] is .Say { text, bad } && bad && text.starts_with("the broadcast ended")
+}

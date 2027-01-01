@@ -7,7 +7,7 @@ Package {
     src: "src"
     caps: [.Fs, .Net, .Clock, .Random, .Stdio, .Env, .Tty, .Process]
     ffi: Ffi {
-        symbols: ["bv_*", "SDL_*"]
+        symbols: ["bv_*", "SDL_*", "bw_*"]
         linux: Link {
             c_sources: ["c/codec.c"]
             c_flags: ["-std=gnu11", "-Wall", "-Wextra"]

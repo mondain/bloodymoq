@@ -1,0 +1,133 @@
+/// The player's side of `web/page.js`: the page calls these exports, and they call the page.
+/// A page's visit to a broadcast goes by a handle, which is no longer good once the visit is over.
+namespace bloodymoq.web
+
+/// What the page does for us. None of these call back before they return.
+pub extern service Page {
+    /// Milliseconds since some moment.
+    fn now() -> f64 = "bw_now"
+    fn connect(visit: u64, url: [u8], protocol: [u8]) = "bw_connect"
+    fn open(visit: u64, id: u64, both_ways: bool, bytes: [u8]) = "bw_open"
+    fn send(visit: u64, id: u64, bytes: [u8], last: bool) = "bw_send"
+    fn stop(visit: u64, id: u64) = "bw_stop"
+    fn close(visit: u64, code: u32, why: [u8]) = "bw_close"
+    /// Call `bw_tick` in this many milliseconds, instead of when we last said.
+    fn wake(visit: u64, ms: f64) = "bw_wake"
+    fn say(text: [u8], bad: bool) = "bw_say"
+    fn track(text: [u8]) = "bw_track"
+}
+
+priv fn now() -> u64 needs { Page } { (Page.now() * 1_000_000.0).to_u64() }
+
+/// Text that the page passed on.
+priv fn text_of(bytes: [u8]) -> str { std.text.from_utf8_slice(bytes) catch { _ => "" } }
+
+/// Has the page do what the visit wants, and then puts the visit back, or ends it.
+priv fn carry_on(visit: u64, move l: bloodymoq.Listing) needs { Page } {
+    while l.next() is .Some(ask) {
+        match ask {
+            .Connect { url, protocol } => Page.connect(visit, std.bytes.of_str(url), std.bytes.of_str(protocol))
+            .Open { id, both_ways, bytes } => Page.open(visit, id, both_ways, bytes)
+            .Send { id, bytes, last } => Page.send(visit, id, bytes, last)
+            .Stop { id } => Page.stop(visit, id)
+            .Close { code, why } => Page.close(visit, code, std.bytes.of_str(why))
+            .Say { text, bad } => Page.say(std.bytes.of_str(text), bad)
+            .Track { text } => Page.track(std.bytes.of_str(text))
+        }
+    }
+    let over = l.is_over()
+    if !over {
+        let at = l.deadline()
+        let t = now()
+        Page.wake(visit, if at > t { (at - t).to_f64() / 1_000_000.0 } else { 0.0 })
+    }
+    let _ = std.hot.try_box_put<bloodymoq.Listing>(visit, move l)
+    if over { let _ = std.hot.try_box_drop<bloodymoq.Listing>(visit) }
+}
+
+/// Starts a visit that lists the tracks of `broadcast`. Returns its handle, or 0 if there is no memory.
+@export("bw_start")
+pub fn start(url: [u8], broadcast: [u8]) -> u64 needs { Page } {
+    let made = std.hot.try_box_new<bloodymoq.Listing>(bloodymoq.Listing.new(text_of(url), text_of(broadcast), now()))
+    let .Ok(visit) = move made else { return 0 }
+    if std.hot.try_box_take<bloodymoq.Listing>(visit) is .Some(l) { carry_on(visit, move l) }
+    visit
+}
+
+/// The session is open. `protocol` is what the server chose, or nothing.
+@export("bw_ready")
+pub fn ready(visit: u64, protocol: [u8]) needs { Page } {
+    if std.hot.try_box_take<bloodymoq.Listing>(visit) is .Some(l) {
+        l.ready(text_of(protocol), now())
+        carry_on(visit, move l)
+    }
+}
+
+/// The server opened a stream. Returns what to call it.
+@export("bw_incoming")
+pub fn incoming(visit: u64, both_ways: bool) -> u64 needs { Page } {
+    let id: u64 = 0
+    if std.hot.try_box_take<bloodymoq.Listing>(visit) is .Some(l) {
+        id = l.incoming(both_ways)
+        carry_on(visit, move l)
+    }
+    id
+}
+
+@export("bw_arrive")
+pub fn arrive(visit: u64, id: u64, bytes: [u8], last: bool) needs { Page } {
+    if std.hot.try_box_take<bloodymoq.Listing>(visit) is .Some(l) {
+        l.arrive(id, bytes, last, now())
+        carry_on(visit, move l)
+    }
+}
+
+@export("bw_reset")
+pub fn reset(visit: u64, id: u64, code: u32) needs { Page } {
+    if std.hot.try_box_take<bloodymoq.Listing>(visit) is .Some(l) {
+        l.reset(id, code.to_u64(), now())
+        carry_on(visit, move l)
+    }
+}
+
+@export("bw_stopped")
+pub fn stopped(visit: u64, id: u64) needs { Page } {
+    if std.hot.try_box_take<bloodymoq.Listing>(visit) is .Some(l) {
+        l.stopped(id, now())
+        carry_on(visit, move l)
+    }
+}
+
+@export("bw_datagram")
+pub fn datagram(visit: u64, bytes: [u8]) needs { Page } {
+    if std.hot.try_box_take<bloodymoq.Listing>(visit) is .Some(l) {
+        l.datagram(bytes, now())
+        carry_on(visit, move l)
+    }
+}
+
+/// The server closed the session.
+@export("bw_closed")
+pub fn closed(visit: u64, code: u32, reason: [u8]) needs { Page } {
+    if std.hot.try_box_take<bloodymoq.Listing>(visit) is .Some(l) {
+        l.closed(code, text_of(reason), now())
+        carry_on(visit, move l)
+    }
+}
+
+/// The session failed, or could not be opened.
+@export("bw_failed")
+pub fn failed(visit: u64, why: [u8]) needs { Page } {
+    if std.hot.try_box_take<bloodymoq.Listing>(visit) is .Some(l) {
+        l.failed(text_of(why), now())
+        carry_on(visit, move l)
+    }
+}
+
+@export("bw_tick")
+pub fn tick(visit: u64) needs { Page } {
+    if std.hot.try_box_take<bloodymoq.Listing>(visit) is .Some(l) {
+        l.tick(now())
+        carry_on(visit, move l)
+    }
+}

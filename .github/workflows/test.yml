@@ -28,3 +28,8 @@ jobs:
         run: |
           blood build bloodymoq.main --release -o bloodymoq
           ./bloodymoq --help
+
+      - name: Build the web page
+        run: |
+          sudo apt-get install -y --no-install-recommends lld-18
+          ./web/build.sh
