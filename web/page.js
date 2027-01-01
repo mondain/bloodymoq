@@ -1,9 +1,12 @@
-// Lends the browser's WebTransport and page to the player, which is Blood: see src/web.blood.
+// Lends the browser's WebTransport, video decoder and page to the player, which is Blood: see src/web.blood.
 // Nothing is decided here.
 
 const form = document.getElementById('form');
 const status = document.getElementById('status');
 const tracks = document.getElementById('tracks');
+const stop = document.getElementById('stop');
+const picture = document.getElementById('picture');
+const below = document.getElementById('below');
 
 /** What each visit has open, by the player's handle for it. */
 const visits = new Map();
@@ -48,8 +51,12 @@ function tell(visit, name, ...args) {
 }
 
 function forget(visit) {
-  clearTimeout(visits.get(visit)?.timer);
+  const v = visits.get(visit);
+  if (!v) return;
+  clearTimeout(v.timer);
+  if (v.decoder && v.decoder.state !== 'closed') v.decoder.close();
   visits.delete(visit);
+  stop.disabled = visits.size === 0;
 }
 
 /** Passes on all that comes on a stream. */
@@ -139,11 +146,61 @@ async function connect(visit, url, protocol) {
   }
 }
 
+/** The formats that start with the brightness of each pixel, one byte each. */
+const PLANAR = /^(I420|I422|I444|NV12)A?$/;
+
+/** Gives the player a decoded picture. */
+async function show(visit, epoch, frame) {
+  try {
+    if (!visits.has(visit)) return;
+    const { width, height } = frame.visibleRect;
+    let pixels, stride, step;
+    if (PLANAR.test(frame.format)) {
+      const all = new Uint8Array(frame.allocationSize());
+      const [plane] = await frame.copyTo(all);
+      pixels = all.subarray(plane.offset, plane.offset + plane.stride * height);
+      [stride, step] = [plane.stride, 1];
+    } else {
+      const context = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
+      context.drawImage(frame, 0, 0, width, height);
+      pixels = new Uint8Array(context.getImageData(0, 0, width, height).data.buffer);
+      [stride, step] = [width * 4, 4];
+    }
+    const aspect = frame.displayWidth / frame.displayHeight;
+    tell(visit, 'bw_picture', epoch, Math.round(frame.timestamp / 1000), width, height, stride, step, aspect, frame.colorSpace.fullRange ? 1 : 0, pixels);
+  } finally {
+    frame.close();
+  }
+}
+
+function newDecoder(visit, epoch) {
+  const broke = (e) => tell(visit, 'bw_broke', epoch, e?.message ?? String(e));
+  let shown = Promise.resolve();
+  const decoder = new VideoDecoder({
+    // One after the other, as copying takes a while and must not change their order.
+    output: (frame) => { shown = shown.then(() => show(visit, epoch, frame)).catch(broke); },
+    error: broke,
+  });
+  return Object.assign(decoder, { epoch, broke });
+}
+
+/** How many characters the picture has room for. */
+function room() {
+  const ruler = document.createElement('span');
+  ruler.textContent = '#'.repeat(100);
+  picture.append(ruler);
+  const wide = ruler.getBoundingClientRect().width / 100;
+  ruler.remove();
+  const high = parseFloat(getComputedStyle(picture).lineHeight);
+  return [Math.max(1, Math.floor(picture.clientWidth / wide)), Math.max(1, Math.floor((innerHeight * 0.85) / high))];
+}
+
 /** What the player calls. */
 const page = {
   bw_now: () => performance.now(),
   bw_connect(visit, url, urlLen, protocol, protocolLen) {
-    visits.set(visit, { transport: null, readers: new Map(), writers: new Map(), timer: 0 });
+    visits.set(visit, { transport: null, decoder: null, readers: new Map(), writers: new Map(), timer: 0 });
+    stop.disabled = false;
     const to = [text(url, urlLen), text(protocol, protocolLen)];
     // Later, because this must not call back before it returns.
     queueMicrotask(() => connect(visit, ...to));
@@ -182,6 +239,35 @@ const page = {
     item.textContent = text(at, n);
     tracks.append(item);
   },
+  bw_decoder(visit, epoch, codec, codecLen, config, configLen) {
+    const v = visits.get(visit);
+    if (!v) return;
+    const settings = { codec: text(codec, codecLen), optimizeForLatency: true };
+    if (configLen > 0) settings.description = copy(config, configLen);
+    try {
+      if (v.decoder?.epoch !== epoch) {
+        if (v.decoder && v.decoder.state !== 'closed') v.decoder.close();
+        v.decoder = null;
+        v.decoder = newDecoder(visit, epoch);
+      }
+      v.decoder.configure(settings);
+    } catch (e) {
+      queueMicrotask(() => tell(visit, 'bw_broke', epoch, e.message));
+    }
+  },
+  bw_decode(visit, pts, key, at, n) {
+    const d = visits.get(visit)?.decoder;
+    if (!d || d.state !== 'configured') return; // It broke, and has said so.
+    try {
+      d.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: pts * 1000, data: copy(at, n) }));
+    } catch (e) {
+      queueMicrotask(() => d.broke(e));
+    }
+  },
+  bw_draw(at, n, belowAt, belowLen) {
+    picture.textContent = text(at, n);
+    below.textContent = text(belowAt, belowLen);
+  },
 };
 
 // Not streamed, so that a server with the wrong MIME type for wasm will do.
@@ -197,12 +283,16 @@ form.addEventListener('submit', (event) => {
   const url = form.elements.url.value;
   const broadcast = form.elements.broadcast.value;
   history.replaceState(null, '', `?${new URLSearchParams({ url, broadcast })}`);
-  for (const [visit, v] of visits) {
-    forget(visit);
-    try {
-      v.transport?.close();
-    } catch {} // It never opened.
-  }
-  tracks.replaceChildren();
-  call('bw_start', url, broadcast);
+  for (const visit of visits.keys()) tell(visit, 'bw_quit');
+  for (const part of [tracks, picture, below]) part.replaceChildren();
+  call('bw_start', url, broadcast, ...room());
+});
+
+stop.addEventListener('click', () => {
+  for (const visit of visits.keys()) tell(visit, 'bw_quit');
+});
+
+addEventListener('resize', () => {
+  const size = room();
+  for (const visit of visits.keys()) tell(visit, 'bw_resize', ...size);
 });

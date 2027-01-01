@@ -7,27 +7,37 @@
 <link rel="icon" href="data:,">
 <style>
 :root { color-scheme: dark; }
-body { margin: 0 auto; max-width: 46rem; padding: 2rem 1rem; background: #0b0f0b; color: #c8f0c8; font: 16px/1.5 ui-monospace, Menlo, Consolas, monospace; }
+body { margin: 0; padding: 2rem 1rem; background: #0b0f0b; color: #c8f0c8; font: 16px/1.5 ui-monospace, Menlo, Consolas, monospace; }
+main { margin: 0 auto; max-width: 46rem; }
 h1 { font-size: 1.25rem; }
 label { display: block; margin: 1rem 0; }
 input, button { box-sizing: border-box; font: inherit; color: inherit; background: #152015; border: 1px solid #5f8f5f; padding: .5rem .75rem; }
 input { display: block; width: 100%; margin-top: .25rem; }
 button { cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+/* A character is half as wide as its line is high, which the player counts on. */
+#picture { margin: 1rem 0 0; font-size: 8px; line-height: 1.2; text-align: center; overflow: hidden; }
+#below { margin: .5rem 0; text-align: center; white-space: pre-wrap; }
 :focus-visible { outline: 2px solid #c8f0c8; outline-offset: 2px; }
 #status.bad { color: #ffb0a0; }
 #status, li { overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
+<main>
 <h1>bloodymoq</h1>
-<p>Lists the tracks of a live Media over QUIC broadcast.</p>
+<p>Plays the picture of a live Media over QUIC broadcast as text. There is no sound yet.</p>
 <form id="form">
 <label>Relay <input name="url" type="url" required placeholder="https://host:4433/moq" autocomplete="url"></label>
 <label>Broadcast <input name="broadcast" required placeholder="live/stream1" autocapitalize="off" spellcheck="false"></label>
-<button>List tracks</button>
+<button>Play</button>
+<button id="stop" type="button" disabled>Stop</button>
 </form>
 <p id="status" role="status"></p>
 <ul id="tracks"></ul>
+</main>
+<pre id="picture" role="img" aria-label="The picture, drawn with characters"></pre>
+<p id="below"></p>
 <noscript>This page needs JavaScript and WebAssembly.</noscript>
 <script type="module" src="page.js"></script>
 </body>

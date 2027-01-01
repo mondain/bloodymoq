@@ -63,14 +63,14 @@ openmoq-publisher --input clip.mp4 --draft 22 --transport raw --paced --loop \
 
 ## In a browser
 
-`web/` has a page that lists a broadcast's tracks. It does not play them yet. The player's Blood code runs there as WebAssembly, and `web/page.js` only lends it the browser's WebTransport and page. Building it also needs `wasm-ld`, such as from `lld-18`:
+`web/` has a page that plays a broadcast's picture as text, without sound so far. The player's Blood code runs there as WebAssembly, and `web/page.js` only lends it the browser's WebTransport, video decoder and page. Building it also needs `wasm-ld`, such as from `lld-18`:
 
 ```sh
 ./web/build.sh
 python3 -m http.server -d web/dist
 ```
 
-Then open `http://localhost:8000`. The relay must be an `https://` address with a certificate that the browser trusts, and the browser must let a page choose the WebTransport protocol, as Chrome does from version 143.
+Then open `http://localhost:8000`. The relay must be an `https://` address with a certificate that the browser trusts, and the browser must let a page choose the WebTransport protocol, as recent ones do. It has been tested with Chrome 159 and Firefox 162.
 
 ## Limits
 

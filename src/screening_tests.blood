@@ -1,0 +1,163 @@
+namespace bloodymoq
+
+const AVCC: [u8; 7] = [1, 0x64, 0, 0x1e, 0xff, 0xe0, 0]
+const LOC: str = r#"{"version":"draft-02","tracks":[{"name":"v","packaging":"loc","codec":"avc1.42c01f","width":4,"height":2}]}"#
+
+fn new_screening() -> Screening fails { CatalogError, MediaError } {
+    let c = Catalog.read(LOC, ["live"])?
+    Screening.new(c, 0, 2, (8, 2), 0)?
+}
+
+/// A frame at `ms`, as LOC carries it.
+fn frame(group: u64, id: u64, ms: u64, config: [u8]) -> bloodymoq.moqt.Object {
+    let properties: Vec<bloodymoq.moqt.Pair> = [bloodymoq.moqt.Pair { kind: 0x08, value: .Number { n: 1000 } }, bloodymoq.moqt.Pair { kind: 0x10, value: .Number { n: ms } }]
+    if config.len > 0 { properties.push(bloodymoq.moqt.Pair { kind: 0x0d, value: .Blob { bytes: config.to_vec() } }) }
+    bloodymoq.moqt.Object { group, subgroup: 0, id, status: .Normal, properties, payload: [0, 0, 0, 1, 0x65] }
+}
+
+fn wanted(mut s: Screening) -> Vec<Ask> {
+    let out: Vec<Ask> = []
+    while s.next() is .Some(a) { out.push(a) }
+    out
+}
+
+/// A white picture of 4 by 2, in rows of 6 bytes.
+fn white(mut s: Screening, epoch: u32, pts: i64) { s.picture(epoch, pts, Raster { width: 4, height: 2, stride: 6, step: 1, aspect: 2.0, full_range: true }, std.Vec.filled<u8>(12, 255)) }
+
+fn quiet() -> bloodymoq.moqt.Session { bloodymoq.moqt.Session.new("", "") }
+
+/// One with 400 ms of pictures in it, so that it has started at time 0.
+fn started() -> (Screening, bloodymoq.moqt.Session) fails { CatalogError, MediaError } {
+    let s = new_screening()?
+    for i in 0..5u64 { s.arrive(frame(1, i, 1000 + i * 100, AVCC), 0) }
+    let q = quiet()
+    s.run(mut q, 0)
+    (move s, move q)
+}
+
+test "frames go to a decoder that is told how to read them" {
+    let (s, _) = started()?
+    let asks = wanted(mut s)
+    assert asks[0] == .Decoder { epoch: 1, codec: "avc1.64001e", config: AVCC.to_vec() }
+    assert asks[1] == .Decode { pts: 1000, key: true, bytes: [0, 0, 0, 1, 0x65] }
+    assert asks[2] is .Decode { pts, key, .. } && pts == 1100 && !key
+    assert asks.len() == 6
+}
+
+test "without a config, the catalog names the codec" {
+    let s = new_screening()?
+    for i in 0..5u64 { s.arrive(frame(1, i, 1000 + i * 100, []), 0) }
+    let q = quiet()
+    s.run(mut q, 0)
+    assert wanted(mut s)[0] == .Decoder { epoch: 1, codec: "avc1.42c01f", config: [] }
+}
+
+test "a picture is drawn when its time has come, and not before" {
+    let (s, q) = started()?
+    let _ = wanted(mut s)
+    white(mut s, 1, 1100)
+    s.run(mut q, 50)
+    assert wanted(mut s).len() == 0 && s.wake(50) == 100
+    s.run(mut q, 100)
+    let asks = wanted(mut s)
+    assert asks.len() == 1 && asks[0] is .Draw { text, below } && text == "@@@@@@@@\n@@@@@@@@" && below.starts_with("4x2  1 shown, 0 dropped")
+}
+
+test "of several pictures that are due only the newest is drawn" {
+    let (s, q) = started()?
+    let _ = wanted(mut s)
+    for at in [1000i64, 1100, 1200] { white(mut s, 1, at) }
+    s.run(mut q, 250)
+    let asks = wanted(mut s)
+    assert asks.len() == 1 && asks[0] is .Draw { below, .. } && below.starts_with("4x2  1 shown, 2 dropped")
+}
+
+test "colour is turned into brightness" {
+    let (s, q) = started()?
+    let _ = wanted(mut s)
+    let pixels: Vec<u8> = []
+    for i in 0..8u64 { pixels.push_bytes(if i % 4 < 2 { [255, 255, 255, 255] } else { [0, 0, 0, 255] }) }
+    s.picture(1, 1000, Raster { width: 4, height: 2, stride: 16, step: 4, aspect: 2.0, full_range: true }, pixels)
+    s.run(mut q, 0)
+    assert wanted(mut s)[0] is .Draw { text, .. } && text == "@@@@    \n@@@@    "
+}
+
+test "a picture that does not add up is left out" {
+    let (s, q) = started()?
+    let _ = wanted(mut s)
+    s.picture(1, 1000, Raster { width: 4, height: 3, stride: 6, step: 1, aspect: 2.0, full_range: true }, [1, 2, 3])
+    s.picture(1, 1000, Raster { width: 4, height: 2, stride: 2, step: 1, aspect: 2.0, full_range: true }, std.Vec.filled<u8>(12, 255))
+    s.run(mut q, 0)
+    assert wanted(mut s).len() == 0 && s.stats.damaged == 2
+}
+
+test "a decoder that breaks down is replaced at the next key frame, but not for ever" {
+    let (s, q) = started()?
+    let _ = wanted(mut s)
+    white(mut s, 1, 1000)
+    s.run(mut q, 0)
+    assert s.broke(1, "bad data") is .None
+    // Words from the old decoder no longer count.
+    white(mut s, 1, 1100)
+    assert s.broke(1, "bad data") is .None
+    let _ = wanted(mut s)
+    s.arrive(frame(1, 5, 1500, AVCC), 100)
+    s.run(mut q, 100)
+    assert wanted(mut s).len() == 0
+    for i in 0..3u64 { s.arrive(frame(2, i, 1600 + i * 100, AVCC), 200) }
+    s.run(mut q, 200)
+    let asks = wanted(mut s)
+    assert asks.len() > 1 && asks[0] is .Decoder { epoch, .. } && epoch == 2 && asks[1] is .Decode { key, .. } && key
+}
+
+test "a browser that cannot decode at all says so at once" {
+    let (s, _) = started()?
+    assert s.broke(1, "not supported") == .Some("this browser cannot decode the picture: not supported")
+}
+
+test "timestamps that jump start it afresh" {
+    let (s, q) = started()?
+    let _ = wanted(mut s)
+    white(mut s, 1, 1300)
+    for i in 0..5u64 { s.arrive(frame(2, i, 900_000 + i * 100, AVCC), 50) }
+    s.run(mut q, 50)
+    for i in 5..10u64 { s.arrive(frame(2, i, 900_000 + i * 100, AVCC), 100) }
+    s.run(mut q, 100)
+    let asks = wanted(mut s)
+    assert asks.len() > 1 && asks[0] is .Decoder { epoch, .. } && epoch == 2
+    white(mut s, 2, 900_500)
+    s.run(mut q, 200)
+    assert wanted(mut s)[0] is .Draw { .. }
+}
+
+test "it does not decode far ahead" {
+    let s = new_screening()?
+    for i in 0..60u64 { s.arrive(frame(1, i, 1000 + i * 20, AVCC), 0) }
+    let q = quiet()
+    s.run(mut q, 0)
+    // The decoder, and then as many frames as may be with it at once.
+    assert wanted(mut s).len() == 17
+    for i in 0..4i64 { white(mut s, 1, 1000 + i * 20) }
+    s.run(mut q, 0)
+    // One was drawn, which leaves room, and four came back.
+    let more: u64 = 0
+    for a in wanted(mut s) { if a is .Decode { .. } { more += 1 } }
+    assert more == 4
+}
+
+test "it ends when all has been shown" {
+    let (s, q) = started()?
+    let _ = wanted(mut s)
+    s.end("the broadcast ended (code 2)", 100)
+    for i in 0..5i64 { white(mut s, 1, 1000 + i * 100) }
+    s.run(mut q, 300)
+    assert s.finished(q, 300) is .None
+    s.run(mut q, 450)
+    assert s.finished(q, 450) == .Some("the broadcast ended (code 2)")
+}
+
+test "silence is an end too" {
+    let (s, q) = started()?
+    assert s.finished(q, 9_999) is .None
+    assert s.finished(q, 10_001) == .Some("nothing has come for 10 seconds")
+}
