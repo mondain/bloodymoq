@@ -1,0 +1,228 @@
+/// The player's side of `web/page.js`: the page calls these exports, and they call the page.
+/// A page's visit to a broadcast goes by a handle, which is no longer good once the visit is over.
+namespace bloodymoq.web
+
+/// What the page does for us. None of these call back before they return.
+pub extern service Page {
+    /// Milliseconds since some moment.
+    fn now() -> f64 = "bw_now"
+    fn connect(visit: u64, url: [u8], protocol: [u8]) = "bw_connect"
+    fn open(visit: u64, id: u64, both_ways: bool, bytes: [u8]) = "bw_open"
+    fn send(visit: u64, id: u64, bytes: [u8], last: bool) = "bw_send"
+    fn stop(visit: u64, id: u64) = "bw_stop"
+    fn close(visit: u64, code: u32, why: [u8]) = "bw_close"
+    /// Call `bw_tick` in this many milliseconds, instead of when we last said.
+    fn wake(visit: u64, ms: f64) = "bw_wake"
+    fn say(text: [u8], bad: bool) = "bw_say"
+    fn track(text: [u8]) = "bw_track"
+    fn decoder(visit: u64, epoch: u32, codec: [u8], config: [u8]) = "bw_decoder"
+    fn decode(visit: u64, pts: f64, key: bool, bytes: [u8]) = "bw_decode"
+    fn draw(text: [u8], below: [u8]) = "bw_draw"
+    /// What the sound card's clock says, in seconds, or less than nothing if it does not run.
+    fn clock() -> f64 = "bw_clock"
+    /// How many seconds it takes until what is played now is heard.
+    fn delay() -> f64 = "bw_delay"
+    fn listen(visit: u64, epoch: u32, rate: u32, channels: u32, config: [u8]) = "bw_listen"
+    fn hear(visit: u64, pts: f64, bytes: [u8]) = "bw_hear"
+    fn play(visit: u64, at: f64, rate: u32, channels: u32, samples: [f32]) = "bw_play"
+    fn hush(visit: u64) = "bw_hush"
+    fn mute(on: bool) = "bw_mute_all"
+}
+
+priv fn now() -> u64 needs { Page } { (Page.now() * 1_000_000.0).to_u64() }
+
+/// Text that the page passed on.
+priv fn text_of(bytes: [u8]) -> str { std.text.from_utf8_slice(bytes) catch { _ => "" } }
+
+/// The visit, if it is not over, with the sound card's clock told.
+priv fn take(visit: u64) -> Option<bloodymoq.Visit> needs { Page } {
+    let Some(l) = std.hot.try_box_take<bloodymoq.Visit>(visit) else { return .None }
+    let at = Page.clock()
+    l.tune(if at >= 0.0 { .Some(bloodymoq.Clock { at, delay: Page.delay() }) } else { .None }, now())
+    .Some(move l)
+}
+
+/// Has the page do what the visit wants, and then puts the visit back, or ends it.
+priv fn carry_on(visit: u64, move l: bloodymoq.Visit) needs { Page } {
+    while l.next() is .Some(ask) {
+        match ask {
+            .Connect { url, protocol } => Page.connect(visit, std.bytes.of_str(url), std.bytes.of_str(protocol))
+            .Open { id, both_ways, bytes } => Page.open(visit, id, both_ways, bytes)
+            .Send { id, bytes, last } => Page.send(visit, id, bytes, last)
+            .Stop { id } => Page.stop(visit, id)
+            .Close { code, why } => Page.close(visit, code, std.bytes.of_str(why))
+            .Say { text, bad } => Page.say(std.bytes.of_str(text), bad)
+            .Track { text } => Page.track(std.bytes.of_str(text))
+            .Decoder { epoch, codec, config } => Page.decoder(visit, epoch, std.bytes.of_str(codec), config)
+            .Decode { pts, key, bytes } => Page.decode(visit, pts.to_f64(), key, bytes)
+            .Listen { epoch, rate, channels, config } => Page.listen(visit, epoch, rate, channels, config)
+            .Hear { pts, bytes } => Page.hear(visit, pts.to_f64(), bytes)
+            .Play { at, rate, channels, samples } => Page.play(visit, at, rate, channels, samples)
+            .Hush => Page.hush(visit)
+            .Mute { on } => Page.mute(on)
+            .Draw { text, below } => Page.draw(std.bytes.of_str(text), std.bytes.of_str(below))
+        }
+    }
+    let over = l.is_over()
+    if !over {
+        let t = now()
+        let at = l.deadline(t)
+        Page.wake(visit, if at > t { (at - t).to_f64() / 1_000_000.0 } else { 0.0 })
+    }
+    let _ = std.hot.try_box_put<bloodymoq.Visit>(visit, move l)
+    if over { let _ = std.hot.try_box_drop<bloodymoq.Visit>(visit) }
+}
+
+/// Starts a visit to `broadcast`, with this many columns and rows for the picture. Returns its handle, or 0 if there is no memory.
+@export("bw_start")
+pub fn start(url: [u8], broadcast: [u8], columns: u32, rows: u32, muted: bool) -> u64 needs { Page } {
+    let l = bloodymoq.Visit.new(text_of(url), text_of(broadcast), (columns.to_u64(), rows.to_u64()), now())
+    l.mute(muted)
+    let made = std.hot.try_box_new<bloodymoq.Visit>(move l)
+    let .Ok(visit) = move made else { return 0 }
+    if take(visit) is .Some(l) { carry_on(visit, move l) }
+    visit
+}
+
+/// The session is open. `protocol` is what the server chose, or nothing.
+@export("bw_ready")
+pub fn ready(visit: u64, protocol: [u8]) needs { Page } {
+    if take(visit) is .Some(l) {
+        l.ready(text_of(protocol), now())
+        carry_on(visit, move l)
+    }
+}
+
+/// The server opened a stream. Returns what to call it.
+@export("bw_incoming")
+pub fn incoming(visit: u64, both_ways: bool) -> u64 needs { Page } {
+    let id: u64 = 0
+    if take(visit) is .Some(l) {
+        id = l.incoming(both_ways)
+        carry_on(visit, move l)
+    }
+    id
+}
+
+@export("bw_arrive")
+pub fn arrive(visit: u64, id: u64, bytes: [u8], last: bool) needs { Page } {
+    if take(visit) is .Some(l) {
+        l.arrive(id, bytes, last, now())
+        carry_on(visit, move l)
+    }
+}
+
+@export("bw_reset")
+pub fn reset(visit: u64, id: u64, code: u32) needs { Page } {
+    if take(visit) is .Some(l) {
+        l.reset(id, code.to_u64(), now())
+        carry_on(visit, move l)
+    }
+}
+
+@export("bw_stopped")
+pub fn stopped(visit: u64, id: u64) needs { Page } {
+    if take(visit) is .Some(l) {
+        l.stopped(id, now())
+        carry_on(visit, move l)
+    }
+}
+
+@export("bw_datagram")
+pub fn datagram(visit: u64, bytes: [u8]) needs { Page } {
+    if take(visit) is .Some(l) {
+        l.datagram(bytes, now())
+        carry_on(visit, move l)
+    }
+}
+
+/// The server closed the session.
+@export("bw_closed")
+pub fn closed(visit: u64, code: u32, reason: [u8]) needs { Page } {
+    if take(visit) is .Some(l) {
+        l.closed(code, text_of(reason), now())
+        carry_on(visit, move l)
+    }
+}
+
+/// The session failed, or could not be opened.
+@export("bw_failed")
+pub fn failed(visit: u64, why: [u8]) needs { Page } {
+    if take(visit) is .Some(l) {
+        l.failed(text_of(why), now())
+        carry_on(visit, move l)
+    }
+}
+
+@export("bw_tick")
+pub fn tick(visit: u64) needs { Page } {
+    if take(visit) is .Some(l) {
+        l.tick(now())
+        carry_on(visit, move l)
+    }
+}
+
+/// The decoder with this number decoded the frame for `pts`. `step` is the bytes from one pixel to
+/// the next: 1 for brightness alone, or 4 for red, green, blue and something.
+@export("bw_picture")
+pub fn picture(visit: u64, epoch: u32, pts: f64, width: u32, height: u32, stride: u32, step: u32, aspect: f64, full_range: bool, pixels: [u8]) needs { Page } {
+    if take(visit) is .Some(l) {
+        let r = bloodymoq.Raster { width: width.to_u64(), height: height.to_u64(), stride: stride.to_u64(), step: step.to_u64(), aspect, full_range }
+        l.picture(epoch, pts.to_i64(), r, pixels, now())
+        carry_on(visit, move l)
+    }
+}
+
+/// The decoder with this number broke down.
+@export("bw_broke")
+pub fn broke(visit: u64, epoch: u32, why: [u8]) needs { Page } {
+    if take(visit) is .Some(l) {
+        l.broke(epoch, text_of(why), now())
+        carry_on(visit, move l)
+    }
+}
+
+/// There is now this much room for the picture.
+@export("bw_resize")
+pub fn resize(visit: u64, columns: u32, rows: u32) needs { Page } {
+    if take(visit) is .Some(l) {
+        l.resize((columns.to_u64(), rows.to_u64()))
+        carry_on(visit, move l)
+    }
+}
+
+/// The user has had enough.
+@export("bw_quit")
+pub fn quit(visit: u64) needs { Page } {
+    if take(visit) is .Some(l) {
+        l.quit()
+        carry_on(visit, move l)
+    }
+}
+
+/// The sound's decoder with this number decoded the sound for `pts`: all samples of one channel, and
+/// then all of the next.
+@export("bw_sound")
+pub fn sound(visit: u64, epoch: u32, pts: f64, rate: u32, channels: u32, samples: [f32]) needs { Page } {
+    if take(visit) is .Some(l) {
+        l.sound(epoch, pts.to_i64(), rate, channels, samples, now())
+        carry_on(visit, move l)
+    }
+}
+
+/// The sound's decoder with this number broke down.
+@export("bw_deaf")
+pub fn deaf(visit: u64, epoch: u32, why: [u8]) needs { Page } {
+    if take(visit) is .Some(l) {
+        l.deaf(epoch, text_of(why), now())
+        carry_on(visit, move l)
+    }
+}
+
+@export("bw_mute")
+pub fn mute(visit: u64, on: bool) needs { Page } {
+    if take(visit) is .Some(l) {
+        l.mute(on)
+        carry_on(visit, move l)
+    }
+}
