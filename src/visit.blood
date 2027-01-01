@@ -158,7 +158,12 @@ pub fn Visit.datagram(mut l: Visit, bytes: [u8], now: u64) {
 pub fn Visit.closed(mut l: Visit, code: u32, reason: str, now: u64) { l.lose(with_reason("the server closed the connection (code $code)", reason), now) }
 
 /// The WebTransport session failed, or never came to be.
-pub fn Visit.failed(mut l: Visit, reason: str, now: u64) { l.lose(with_reason("the connection failed", reason), now) }
+pub fn Visit.failed(mut l: Visit, reason: str, now: u64) {
+    let why = with_reason("the connection failed", reason)
+    // Browsers keep public pages from private addresses, and do not say that this is why.
+    let hint = "If the relay is on your own network, allow this page to reach the local network in the browser's site settings"
+    l.lose(if l.connected { why } else { "$why${if why.ends_with(".") { "" } else { "." }} $hint" }, now)
+}
 
 priv fn Visit.lose(mut l: Visit, why: str, now: u64) {
     if l.over { return }

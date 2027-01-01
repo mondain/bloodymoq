@@ -156,6 +156,7 @@ async function connect(visit, url, protocol) {
   } catch (e) {
     tell(visit, 'bw_failed', e?.message ?? String(e));
   }
+  forget(visit);
 }
 
 /** The formats that start with the brightness of each pixel, one byte each. */

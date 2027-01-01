@@ -63,7 +63,9 @@ openmoq-publisher --input clip.mp4 --draft 22 --transport raw --paced --loop \
 
 ## In a browser
 
-`web/` has a page that plays a broadcast, with the picture as text. A broadcast of sound alone does not play there yet. The player's Blood code runs there as WebAssembly, and `web/page.js` only lends it the browser's WebTransport, decoders, sound and page. Building it also needs `wasm-ld`, such as from `lld-18`:
+The player also runs at [mondain.github.io/bloodymoq](https://mondain.github.io/bloodymoq/).
+
+`web/` has the page. It plays a broadcast, with the picture as text. A broadcast of sound alone does not play there yet. The player's Blood code runs there as WebAssembly, and `web/page.js` only lends it the browser's WebTransport, decoders, sound and page. Building it also needs `wasm-ld`, such as from `lld-18`:
 
 ```sh
 ./web/build.sh
@@ -71,6 +73,8 @@ python3 -m http.server -d web/dist
 ```
 
 Then open `http://localhost:8000`. The relay must be an `https://` address with a certificate that the browser trusts, and the browser must let a page choose the WebTransport protocol, as recent ones do. It has been tested with Chrome 159 and Firefox 162.
+
+A public page may reach a relay with a private address only if you allow it: the browser asks for access to the local network, or has it in the page's site settings.
 
 ## Limits
 
