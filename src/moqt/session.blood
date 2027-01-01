@@ -86,7 +86,8 @@ pub struct Session {
     priv failure: Option<Violation>
 }
 
-/// `authority` and `path` are the parts of the server's URL. The path may be empty.
+/// `authority` and `path` are the parts of the server's URL. The path may be empty. Over WebTransport
+/// both must be.
 pub fn Session.new(authority: str, path: str) -> Session {
     let s = Session {
         commands: std.VecDeque.new<Command>(),

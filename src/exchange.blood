@@ -1,8 +1,9 @@
-/// Joins a MOQT session to the QUIC connection under it.
+/// Joins a MOQT session to the QUIC connection under it, or to the WebTransport session on that.
 namespace bloodymoq
 
 pub struct Exchange {
     pub quic: bloodyquic.Connection
+    priv web: Option<bloodyquic.wt.Session>
     pub session: bloodymoq.moqt.Session
     /// A stream to open once the server allows it. Later commands wait behind it.
     priv stuck: Option<bloodymoq.moqt.Command>
@@ -10,16 +11,16 @@ pub struct Exchange {
     pub ended: Option<bloodyquic.Ending>
 }
 
-/// The name of draft 22 in the handshake.
+/// The name of draft 22 in the handshake, or in the request for a WebTransport session.
 pub const ALPN: str = "moqt-22"
 
-pub fn Exchange.new(move quic: bloodyquic.Connection, move session: bloodymoq.moqt.Session) -> Exchange {
-    Exchange { quic, session, stuck: .None, ended: .None }
+pub fn Exchange.new(move quic: bloodyquic.Connection, move web: Option<bloodyquic.wt.Session>, move session: bloodymoq.moqt.Session) -> Exchange {
+    Exchange { quic, web, session, stuck: .None, ended: .None }
 }
 
 /// Passes on what arrived, and then what the session wants done.
 pub fn Exchange.pass(mut e: Exchange, now: u64) {
-    while e.quic.next_event() is .Some(event) {
+    while e.next_event(now) is .Some(event) {
         match event {
             .Readable { id } => {
                 let bytes = std.bytes.Bytes.new()
@@ -34,10 +35,37 @@ pub fn Exchange.pass(mut e: Exchange, now: u64) {
         }
     }
     e.session.tick(now)
-    // We could speak sooner. But if our first words overtake the end of our handshake, the Red5
-    // relay acknowledges them and never acts on them. Waiting costs one round trip.
-    if !e.quic.is_confirmed() { return }
+    if !e.is_ready() { return }
     while e.next() is .Some(c) { if !e.obey(move c, now) { break } }
+}
+
+priv fn Exchange.next_event(mut e: Exchange, now: u64) -> Option<bloodyquic.Event> {
+    let Some(taken) = std.mem.take(mut e.web) else { return e.quic.next_event() }
+    let w = move taken
+    let event = w.next_event(mut e.quic, now)
+    e.web = .Some(move w)
+    event
+}
+
+/// Whether MOQT may speak. Over QUIC we could do so sooner. But if our first words overtake the end
+/// of our handshake, the Red5 relay acknowledges them and never acts on them. Waiting costs one
+/// round trip.
+pub fn Exchange.is_ready(e: Exchange) -> bool { if e.web is .Some(w) { w.is_open() } else { e.quic.is_confirmed() } }
+
+priv fn Exchange.open(mut e: Exchange, both_ways: bool) -> Option<u64> {
+    let Some(taken) = std.mem.take(mut e.web) else { return if both_ways { e.quic.open_bidi() } else { e.quic.open_uni() } }
+    let w = move taken
+    let id = if both_ways { w.open_bidi(mut e.quic) } else { w.open_uni(mut e.quic) }
+    e.web = .Some(move w)
+    id
+}
+
+/// Says goodbye. A WebTransport session may wait for the answer, which `pass` notes as `ended`.
+pub fn Exchange.close(mut e: Exchange, code: u64, why: str, now: u64) {
+    let Some(taken) = std.mem.take(mut e.web) else { e.quic.close(code, why, now); return }
+    let w = move taken
+    w.close(mut e.quic, (code & 0xffffffff).to_u32(), why, now)
+    e.web = .Some(move w)
 }
 
 priv fn Exchange.next(mut e: Exchange) -> Option<bloodymoq.moqt.Command> {
@@ -49,8 +77,7 @@ priv fn Exchange.next(mut e: Exchange) -> Option<bloodymoq.moqt.Command> {
 priv fn Exchange.obey(mut e: Exchange, move c: bloodymoq.moqt.Command, now: u64) -> bool {
     match c {
         .Open { request, both_ways, bytes } => {
-            let opened = if both_ways { e.quic.open_bidi() } else { e.quic.open_uni() }
-            let Some(id) = opened else {
+            let Some(id) = e.open(both_ways) else {
                 e.stuck = .Some(c.clone())
                 return false
             }
@@ -59,8 +86,8 @@ priv fn Exchange.obey(mut e: Exchange, move c: bloodymoq.moqt.Command, now: u64)
             e.session.opened(request, id)
         }
         .Send { id, bytes, last } => { let _ = e.quic.write(id, bytes, last) }
-        .Stop { id } => e.quic.stop_sending(id, 0)
-        .Close { code, why } => e.quic.close(code, why, now)
+        .Stop { id } => if e.web is .Some(w) { w.stop_sending(mut e.quic, id, 0) } else { e.quic.stop_sending(id, 0) }
+        .Close { code, why } => e.close(code, why, now)
     }
     true
 }

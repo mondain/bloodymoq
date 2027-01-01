@@ -16,7 +16,7 @@ pub struct Args {
     waveform: bool,
     @cli.Command(short: "r", default: "0", value_name: "SECONDS", help: "Receive the picture and sound for this long without playing them, then report")
     receive: u64,
-    @cli.Command(positional: true, help: "moqt://host[:port][/path]")
+    @cli.Command(positional: true, help: "moqt://host[:port][/path], or https:// for WebTransport")
     url: str,
     @cli.Command(positional: true, help: "Its namespace, like live/stream1")
     broadcast: str,
@@ -31,6 +31,8 @@ priv const MAX_BUFFER: u64 = 30_000
 /// A day.
 priv const MAX_SECONDS: u64 = 86_400
 priv const SECOND: u64 = 1_000_000_000
+/// How long a server may take to agree that a session is over.
+priv const GOODBYE: u64 = 250_000_000
 // Linux's names for a socket's receive buffer.
 priv const SOL_SOCKET: i32 = 1
 priv const SO_RCVBUF: i32 = 8
@@ -59,6 +61,14 @@ pub fn main() -> u8 needs { std.sys.Tty, std.sys.Signals, std.os.Libc, std.sys.E
         .Failed { why } | .Ending { why } => complain(why)
         .Nothing => complain("no catalog came in time. Is anything being published as ${args.broadcast}?")
     }
+    e.close(0, "", std.sys.Clock.now())
+    // Only WebTransport has an answer to wait for.
+    let latest = std.sys.Clock.now() + GOODBYE
+    e.pass(std.sys.Clock.now())
+    while e.ended is .None && std.sys.Clock.now() < latest {
+        link.turn(mut e.quic, latest) catch { _ => break }
+        e.pass(std.sys.Clock.now())
+    }
     e.quic.close(0, "", std.sys.Clock.now())
     link.flush(mut e.quic)
     link.shut()
@@ -79,7 +89,7 @@ priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
 
 priv fn explain(e: UrlError) -> str {
     match e {
-        .Scheme => "the URL must start with moqt://"
+        .Scheme => "the URL must start with moqt:// or https://"
         .Host => "the URL has no host"
         .Port => "the port must be 1 to 65535"
     }
@@ -145,8 +155,13 @@ priv fn dial(url: Url, verify: bool) -> (bloodyquic.Link, Exchange) needs { std.
         bloodyquic.LinkError.NoAddress => fail NoDial { why: "${url.host} has no address we can reach" }
         bloodyquic.LinkError.Io { error } => fail NoDial { why: "cannot open a socket: ${error}" }
     }
-    let session = bloodymoq.moqt.Session.new(url.authority, url.path)
-    (move link, Exchange.new(bloodyquic.Connection.connect(move config, std.sys.Clock.now(), entropy), move session))
+    let web: Option<bloodyquic.wt.Session> = .None
+    if url.web {
+        bloodyquic.wt.prepare(mut config)
+        web = .Some(bloodyquic.wt.Session.new(url.authority, url.path, [ALPN.clone()]))
+    }
+    let session = if url.web { bloodymoq.moqt.Session.new("", "") } else { bloodymoq.moqt.Session.new(url.authority, url.path) }
+    (move link, Exchange.new(bloodyquic.Connection.connect(move config, std.sys.Clock.now(), entropy), move web, move session))
 }
 
 /// Waits for the catalog.
@@ -170,7 +185,7 @@ priv fn wait(mut link: bloodyquic.Link, mut e: Exchange, home: [str], patience: 
         if e.session.failure() is .Some(v) { return .Failed { why: "the server broke a rule: ${v.why}" } }
         if e.ended is .Some(why) { return .Failed { why: why_ended(why) } }
     }
-    if !e.quic.is_confirmed() { return .Failed { why: why_ended(.Silence) } }
+    if !e.is_ready() { return .Failed { why: why_ended(.Silence) } }
     last
 }
 

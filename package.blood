@@ -1,7 +1,7 @@
 /// `bloodymoq`: a Media over QUIC player for the terminal.
 Package {
     name: "bloodymoq"
-    version: "0.4.0"
+    version: "0.5.0"
     toolchain: "0.0.29"
     entry: "bloodymoq.main"
     src: "src"
@@ -17,7 +17,7 @@ Package {
     }
     deps: [
         // A checkout beside this one, until `bloodyquic` is published.
-        Dep { name: "bloodyquic", source: .Git { url: "file:///media/mondain/terrorbyte/workspace/github/bloodyquic", tag: "v0.2.0" }, caps: [.Fs, .Net, .Clock] }
+        Dep { name: "bloodyquic", source: .Git { url: "file:///media/mondain/terrorbyte/workspace/github/bloodyquic", tag: "v0.3.0" }, caps: [.Fs, .Net, .Clock] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

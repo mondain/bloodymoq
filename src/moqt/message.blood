@@ -53,12 +53,13 @@ priv fn put_message(mut out: std.bytes.Bytes, kind: u64, body: [u8]) requires bo
     out.push_bytes(body)
 }
 
-/// Appends SETUP, which starts the control stream.
+/// Appends SETUP, which starts the control stream. WebTransport says the authority and the path in
+/// its own request, so there both must be empty here.
 pub fn put_setup(mut out: std.bytes.Bytes, authority: str, path: str) {
     let body = std.bytes.Bytes.new()
     let last: u64 = 0
     if path.len() > 0 { put_blob(mut body, mut last, PATH, path) }
-    put_blob(mut body, mut last, AUTHORITY, authority)
+    if authority.len() > 0 { put_blob(mut body, mut last, AUTHORITY, authority) }
     put_message(mut out, SETUP, body)
 }
 

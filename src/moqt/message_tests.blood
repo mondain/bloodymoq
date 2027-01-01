@@ -77,3 +77,9 @@ test "messages that break the rules are refused" {
         assert (try only(text)) is .Err(_)
     }
 }
+
+test "over WebTransport the setup leaves out what the request already said" {
+    let out = std.bytes.Bytes.new()
+    put_setup(mut out, "", "")
+    assert out.into_vec() == hex("af000000")
+}

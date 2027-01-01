@@ -1,6 +1,6 @@
 # bloodymoq: a Media over QUIC player in Blood
 
-Status: approved 2026-12-31. Milestones 1 to 4 work, tested against the Red5 relay on that date: the program plays a broadcast's picture as ASCII with its sound, lists its tracks, or receives them and reports. Ten minutes each of CMAF and LOC came whole, 92,235 objects, none more than 36 ms later than the quickest. In a clip of flashes and beeps, sound was 11 ms ahead of the picture as measured, which is about 32 ms of the player's own, steady for a minute with and without 2% loss. Milestone 5 is next.
+Status: approved 2026-12-31. All five milestones work, tested against the Red5 relay on that date: the program plays a broadcast's picture as ASCII with its sound, lists its tracks, or receives them and reports. Ten minutes each of CMAF and LOC came whole, 92,235 objects, none more than 36 ms later than the quickest. In a clip of flashes and beeps, sound was 11 ms ahead of the picture as measured, which is about 32 ms of the player's own, steady for a minute with and without 2% loss. Over WebTransport the Red5 relay gives the same: 25 seconds of playback matched raw QUIC frame for frame, and 45 seconds of 1080p had no stalls. The public relay opens a session too, but no broadcast was played from it.
 
 ## Intent
 
@@ -8,17 +8,18 @@ A terminal player for live MoQ streams: moqy's ASCII playback, written in Blood.
 
 ```
 bloodymoq moqt://red5.xrtc.xyz:4433 live/stream1
+bloodymoq https://red5.xrtc.xyz:4433/moq live/stream1
 ```
 
 ## Goals
 
-- Subscribe to one namespace over raw QUIC with MOQT draft 22, find its tracks from the catalog, and play video as grayscale ASCII with sound in sync.
+- Subscribe to one namespace over raw QUIC or WebTransport with MOQT draft 22, find its tracks from the catalog, and play video as grayscale ASCII with sound in sync.
 - Play what moqxr publishes by default (CMAF) and its LOC mode.
 - Recover from a stalled network by skipping forward, as `bloodyvid` does, and always give the terminal back.
 
 ## Non-goals for the first version
 
-Publishing, other drafts, DRM, seeking and replay, LOCMAF, switching between qualities, an SDL video window, WebTransport (planned, see Milestones).
+Publishing, other drafts, DRM, seeking and replay, LOCMAF, switching between qualities, an SDL video window.
 
 ## Anti-goals
 
