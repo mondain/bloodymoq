@@ -1,0 +1,46 @@
+/// A stereo level meter with the slow needle of a VU meter, in decibels below full scale.
+namespace bloodymoq.meter
+
+/// The mean square of one block of sound, for the left and right channels.
+@derive(Copy, Eq, Show)
+pub struct Power { pub left: f64, pub right: f64 }
+
+/// Measures interleaved `samples`. Mono counts as both sides; channels past the second are ignored.
+pub fn Power.of(samples: [f32], channels: u64) -> Power requires channels > 0 {
+    let frames = samples.len() / channels
+    if frames == 0 { return Power { left: 0.0, right: 0.0 } }
+    let other: u64 = if channels > 1 { 1 } else { 0 }
+    let left: f64 = 0.0
+    let right: f64 = 0.0
+    for i in 0..frames {
+        let l = samples[i * channels].to_f64()
+        let r = samples[i * channels + other].to_f64()
+        left += l * l
+        right += r * r
+    }
+    Power { left: left / frames.to_f64(), right: right / frames.to_f64() }
+}
+
+/// The needle's time constant in milliseconds, which settles it to 99% in the 300 ms of a VU meter.
+priv const INERTIA_MS: f64 = 65.0
+/// The bottom of the scale, in decibels below full scale.
+priv const RANGE_DB: f64 = 60.0
+
+pub struct Meter { priv power: Power }
+
+pub fn Meter.new() -> Meter { Meter { power: Power { left: 0.0, right: 0.0 } } }
+
+/// Moves the needles towards `p`, which lasted `ms` milliseconds.
+pub fn Meter.feed(mut m: Meter, p: Power, ms: f64) {
+    let step = 1.0 - std.f64.exp(-ms / INERTIA_MS)
+    m.power.left += (p.left - m.power.left) * step
+    m.power.right += (p.right - m.power.right) * step
+}
+
+/// Where each needle stands, from 0 at -60 dB or less to 1 at full scale.
+pub fn Meter.levels(m: Meter) -> (f64, f64) { (scale(m.power.left), scale(m.power.right)) }
+
+priv fn scale(power: f64) -> f64 {
+    if power <= 0.0 { return 0.0 }
+    std.num.clamp<f64>((10.0 * std.f64.log10(power) + RANGE_DB) / RANGE_DB, 0.0, 1.0)
+}

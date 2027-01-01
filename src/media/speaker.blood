@@ -1,0 +1,139 @@
+/// The sound card, through SDL2 called directly.
+namespace bloodymoq.speaker
+
+/// `SDL_AudioSpec`.
+@repr(C) @derive(Copy)
+pub struct AudioSpec {
+    freq: i32
+    format: u16
+    channels: u8
+    silence: u8 = 0
+    samples: u16
+    padding: u16 = 0
+    size: u32 = 0
+    callback: u64 = 0
+    userdata: u64 = 0
+}
+
+/// The SDL calls used here. Strings that SDL returns stay its own.
+pub extern service Native {
+    fn init(flags: u32) -> i32 = "SDL_Init"
+    fn quit() = "SDL_Quit"
+    fn error() -> std.ffi.CStr = "SDL_GetError"
+    fn force_hint(name: std.ffi.CStr, value: std.ffi.CStr, priority: i32) -> i32 = "SDL_SetHintWithPriority"
+    fn open_audio(device: u64, capture: i32, want: AudioSpec, got: u64, changes: i32) -> u32 = "SDL_OpenAudioDevice"
+    fn close_audio(device: u32) = "SDL_CloseAudioDevice"
+    fn pause_audio(device: u32, paused: i32) = "SDL_PauseAudioDevice"
+    fn queue_audio(device: u32, @ptr samples: [f32], bytes: u32) -> i32 = "SDL_QueueAudio"
+    fn queued_audio(device: u32) -> u32 = "SDL_GetQueuedAudioSize"
+    fn lock_audio(device: u32) = "SDL_LockAudioDevice"
+    fn unlock_audio(device: u32) = "SDL_UnlockAudioDevice"
+    fn clear_audio(device: u32) = "SDL_ClearQueuedAudio"
+}
+
+/// What SDL said went wrong.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+priv fn last_error() -> Error needs { Native } { Error { message: Native.error().to_str() ?? "unknown SDL error" } }
+
+/// Makes a hint win over an environment variable of the same name.
+priv const OVERRIDE: i32 = 2
+priv const INIT_AUDIO: u32 = 0x10
+priv const FLOAT32: u16 = 0x8120
+
+/// Starts SDL's sound, and leaves signals to us.
+pub fn start() needs { Native } fails { Error } {
+    let _ = Native.force_hint(c"SDL_NO_SIGNAL_HANDLERS", c"1", OVERRIDE)
+    if Native.init(INIT_AUDIO) != 0 { fail last_error() }
+}
+
+pub fn stop() needs { Native } { Native.quit() }
+
+/// A hole longer than this is a jump, and shorter than that only rounding, in milliseconds.
+priv const LONGEST_HOLE: i64 = 1000
+priv const ROUNDING: i64 = 5
+
+/// How many samples of silence, for each channel, belong between sound that ends at `end` and sound
+/// that starts at `pts`.
+pub fn hole(pts: i64, end: i64, rate: u32) -> u64 {
+    if pts <= end { return 0 }
+    let ms = pts.saturating_sub(end)
+    if ms <= ROUNDING || ms > LONGEST_HOLE { 0 } else { ms.to_u64() * rate.to_u64() / 1000 }
+}
+
+/// Samples the sound card takes at a time, per channel.
+priv const BLOCK: u16 = 1024
+
+/// An open sound card with its own queue. It starts paused.
+pub struct Speaker {
+    priv device: u32
+    pub rate: u32
+    pub channels: u32
+    /// The queued samples as they were before muting, so that unmuting can bring them back.
+    priv recent: Vec<f32>
+    priv muted: bool
+}
+
+pub fn Speaker.open(rate: u32, channels: u32) -> Speaker needs { Native } fails { Error } {
+    let want = AudioSpec { freq: rate.to_i32(), format: FLOAT32, channels: channels.to_u8(), samples: BLOCK }
+    // No changes allowed, so SDL converts when the card wants another format.
+    let device = Native.open_audio(0, 0, want, 0, 0)
+    if device == 0 { fail last_error() }
+    Speaker { device, rate, channels, recent: [], muted: false }
+}
+
+/// Silences the sound, or brings it back, at once: what is already queued changes too.
+pub fn Speaker.set_muted(mut s: Speaker, muted: bool) needs { Native } fails { Error } {
+    if s.muted == muted { return }
+    s.muted = muted
+    // The lock keeps the sound card from taking a block between the count and the swap.
+    Native.lock_audio(s.device)
+    defer Native.unlock_audio(s.device)
+    s.forget_played()
+    Native.clear_audio(s.device)
+    s.enqueue(s.pending())?
+}
+
+/// Drops remembered samples that have left the queue.
+priv fn Speaker.forget_played(mut s: Speaker) needs { Native } {
+    let queued = Native.queued_audio(s.device).to_u64() / 4
+    if s.recent.len() > queued { s.recent = s.recent.view_of()[s.recent.len() - queued..].to_vec() }
+}
+
+/// The samples the queue should hold: what was played, or as much silence.
+pub fn Speaker.pending(s: Speaker) -> Vec<f32> {
+    if s.muted { Vec.filled(s.recent.len(), 0.0) } else { s.recent.clone() }
+}
+
+/// Queues interleaved samples.
+pub fn Speaker.play(mut s: Speaker, samples: [f32]) needs { Native } fails { Error } {
+    s.forget_played()
+    for x in samples { s.recent.push(x) }
+    if s.muted { s.enqueue(Vec.filled<f32>(samples.len(), 0.0))? } else { s.enqueue(samples)? }
+}
+
+priv fn Speaker.enqueue(s: Speaker, samples: [f32]) needs { Native } fails { Error } {
+    if samples.is_empty() { return }
+    if Native.queue_audio(s.device, samples, (samples.len() * 4).to_u32()) != 0 { fail last_error() }
+}
+
+/// How many milliseconds are still to be heard, or 0 once the queue is empty.
+pub fn Speaker.queued(s: Speaker) -> i64 needs { Native } {
+    let bytes = Native.queued_audio(s.device).to_i64()
+    if bytes == 0 { return 0 }
+    // SDL takes a block out of the queue just before playing it.
+    (bytes / (4 * s.channels.to_i64()) + BLOCK.to_i64()) * 1000 / s.rate.to_i64()
+}
+
+pub fn Speaker.pause(s: Speaker, paused: bool) needs { Native } {
+    Native.pause_audio(s.device, if paused { 1 } else { 0 })
+}
+
+/// Forgets everything queued.
+pub fn Speaker.clear(mut s: Speaker) needs { Native } {
+    Native.clear_audio(s.device)
+    s.recent.clear()
+}
+
+pub fn Speaker.close(move s: Speaker) needs { Native } { Native.close_audio(s.device) }

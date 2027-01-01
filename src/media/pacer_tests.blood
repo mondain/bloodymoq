@@ -108,3 +108,12 @@ test "is running only between start and pause" {
     let _ = p.tick(200)
     assert !p.is_running()
 }
+
+test "when the sound is over the picture leads" {
+    let p = running()
+    p.video_arrived(600)
+    assert p.tick(199) == .None
+    p.audio_over()
+    assert p.tick(400) == .None && p.position(400) == .Some(400)
+    assert p.tick(600) == .Pause
+}

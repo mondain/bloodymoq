@@ -1,0 +1,55 @@
+namespace bloodymoq.meter
+
+priv fn near(a: f64, b: f64) -> bool { a > b - 0.01 && a < b + 0.01 }
+
+/// A meter that has heard `p` long enough to settle.
+priv fn settled(p: Power) -> (f64, f64) {
+    let m = Meter.new()
+    for _ in 0..100u64 { m.feed(p, 20.0) }
+    m.levels()
+}
+
+test "stereo sides are measured apart" {
+    let p = Power.of([0.5f32, 0.1, -0.5, -0.1], 2)
+    assert near(p.left, 0.25) && near(p.right, 0.01)
+}
+
+test "mono fills both sides" {
+    assert Power.of([0.5f32, -0.5], 1) == Power { left: 0.25, right: 0.25 }
+}
+
+test "extra channels are ignored" {
+    let p = Power.of([0.5f32, 0.5, 1.0, 1.0, 1.0, 1.0], 6)
+    assert near(p.left, 0.25) && near(p.right, 0.25)
+}
+
+test "an empty block is silence" {
+    assert Power.of([], 2) == Power { left: 0.0, right: 0.0 }
+}
+
+test "the scale runs from -60 dB to full scale" {
+    let (full, half) = settled(Power { left: 1.0, right: 0.001 })
+    assert near(full, 1.0)
+    assert near(half, 0.5)
+    let (quiet, silent) = settled(Power { left: 0.0000001, right: 0.0 })
+    assert quiet == 0.0 && silent == 0.0
+}
+
+test "a level past full scale stays on the meter" {
+    let (left, _) = settled(Power { left: 4.0, right: 0.0 })
+    assert left == 1.0
+}
+
+test "the needle rises and falls gradually, settling in about 300 ms" {
+    let loud = Power { left: 1.0, right: 1.0 }
+    let m = Meter.new()
+    m.feed(loud, 20.0)
+    let (early, _) = m.levels()
+    for _ in 0..14u64 { m.feed(loud, 20.0) }
+    let (later, _) = m.levels()
+    assert early > 0.0 && early < later
+    assert near(later, 1.0)
+    m.feed(Power { left: 0.0, right: 0.0 }, 20.0)
+    let (falling, _) = m.levels()
+    assert falling < later && falling > 0.5
+}

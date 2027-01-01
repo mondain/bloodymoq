@@ -7,6 +7,8 @@ pub struct Stats {
     pub shown: u64 = 0
     /// Frames that came too late to show, or that we skipped to get back to live.
     pub dropped: u64 = 0
+    /// Groups of pictures whose rest we did not wait for. How many frames that was, nobody told us.
+    pub given_up: u64 = 0
     /// Times there was nothing left to show.
     pub stalls: u64 = 0
     /// Objects and frames that made no sense.
@@ -23,17 +25,58 @@ priv const STRAGGLING_MS: i64 = 2000
 /// How often to look whether the window has changed, and to renew the line under the picture.
 priv const LOOK: i64 = 250
 
-priv struct Player {
-    title: str
-    /// The track's name, and its number in the session.
+/// How often to draw when there is sound and no picture.
+priv const METER_MS: i64 = 50
+/// How much sound the waveform shows: the last tenth of a second at 48 kHz.
+priv const WAVE_SAMPLES: u64 = 4800
+priv const BAR: u64 = 6
+
+@derive(Copy)
+pub struct Options {
+    /// How far to stay behind live, in milliseconds.
+    pub buffer: i64
+    pub mute: bool
+    /// Draw the sound instead of playing it.
+    pub waveform: bool
+}
+
+/// A track that is coming in.
+priv struct Feed {
+    video: bool
     name: str
+    /// Its number in the session.
     track: u64
     unpacker: Unpacker
     timeline: Timeline
+    over: bool
+}
+
+/// A block of sound, to be measured and drawn when it is heard.
+priv struct Heard { pts: i64, ms: f64, power: bloodymoq.meter.Power, wave: Vec<f32> }
+
+priv struct Sound {
+    decoder: Option<bloodymoq.codec.AudioDecoder>
+    config: Vec<u8>
+    samples: Vec<f32>
+    speaker: Option<bloodymoq.speaker.Speaker>
+    /// There is no speaker, because the user does not want one or it does not work.
+    silent: bool
+    muted: bool
+    /// The media time at which the queued sound ends.
+    end: i64
+    ahead: std.VecDeque<Heard>
+    meter: bloodymoq.meter.Meter
+    wave: Vec<f32>
+}
+
+priv struct Player {
+    title: str
+    feeds: Vec<Feed>
     pacer: bloodymoq.pacer.Pacer
     decoder: Option<bloodymoq.codec.VideoDecoder>
     config: Vec<u8>
     pictures: std.VecDeque<bloodymoq.codec.Picture>
+    sound: Sound
     /// The picture on the screen.
     luma: Vec<u8>
     shape: (u64, u64)
@@ -42,49 +85,88 @@ priv struct Player {
     /// Columns and rows of the window.
     window: (u64, u64)
     looked: i64
+    drawn: i64
     status: str
     heard: i64
-    /// Since when the track is over, and why.
+    /// Since when the broadcast is over, and why.
     over: Option<(i64, str)>
     quit: bool
     stats: Stats
+    /// What the user should hear about once the terminal is theirs again.
+    notes: Vec<str>
 }
 
 /// Why playing stopped, unless the user asked for it, and whether that is a failure.
-pub struct Ending { pub stats: Stats, pub why: Option<str>, pub failed: bool }
+pub struct Ending { pub stats: Stats, pub notes: Vec<str>, pub why: Option<str>, pub failed: bool }
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
 
-/// Plays video track `i` of the catalog until it ends or the user has had enough.
-pub fn play(mut link: bloodyquic.Link, mut e: Exchange, t: Terminal, catalog: Catalog, i: u64, title: str, buffer: u64) -> Ending
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc, bloodymoq.codec.Native }
-    requires i < catalog.tracks.len()
+/// Plays the chosen tracks of the catalog until they end or the user has had enough.
+pub fn play(mut link: bloodyquic.Link, mut e: Exchange, t: Terminal, catalog: Catalog, choice: Choice, title: str, options: Options) -> Ending
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc, bloodymoq.codec.Native, bloodymoq.speaker.Native }
 {
-    let unpacker = Unpacker.new(catalog, catalog.tracks[i]) catch { MediaError { why } => return Ending { stats: Stats {}, why: .Some("cannot read the picture: $why"), failed: true } }
-    let track = e.session.subscribe(catalog.namespace_of(catalog.tracks[i]), catalog.tracks[i].name, .NextGroup)
     let now = now_ms()
     let p = Player {
-        title: title.clone(), name: catalog.tracks[i].name.clone(), track, unpacker, timeline: Timeline.new(), pacer: bloodymoq.pacer.Pacer.new(buffer.to_i64()),
+        title: title.clone(), feeds: [], pacer: bloodymoq.pacer.Pacer.new(options.buffer),
         decoder: .None, config: [], pictures: std.VecDeque.new(), luma: [], shape: (0, 0), aspect: 1.0, full_range: false,
-        window: t.size(), looked: now, status: "", heard: now, over: .None, quit: false, stats: Stats {},
+        sound: Sound {
+            decoder: .None, config: [], samples: std.Vec.filled<f32>(bloodymoq.codec.MAX_SAMPLES, 0.0), speaker: .None, silent: options.waveform,
+            muted: options.mute, end: 0, ahead: std.VecDeque.new(), meter: bloodymoq.meter.Meter.new(), wave: [],
+        },
+        window: t.size(), looked: now, drawn: 0, status: "", heard: now, over: .None, quit: false, stats: Stats {}, notes: [],
+    }
+    if choice.video is .Some(i) { p.follow(mut e, catalog, i, true) }
+    if choice.audio is .Some(i) { p.follow(mut e, catalog, i, false) }
+    let sounds = p.has(false) && !p.sound.silent
+    if sounds {
+        bloodymoq.speaker.start() catch { bloodymoq.speaker.Error { message } => p.no_speaker(message) }
     }
     let result = try p.run(mut link, mut e, t)
-    p.stats.dropped += p.timeline.dropped
+    for f in p.feeds { p.stats.dropped += f.timeline.dropped }
     while p.pictures.pop_front() is .Some(old) { old.release() }
     if std.mem.take(mut p.decoder) is .Some(d) { d.close() }
+    if std.mem.take(mut p.sound.decoder) is .Some(d) { d.close() }
+    if std.mem.take(mut p.sound.speaker) is .Some(k) { k.close() }
+    if sounds { bloodymoq.speaker.stop() }
+    let notes = std.mem.take(mut p.notes)
     match result {
-        .Ok(why) => Ending { stats: p.stats, why: move why, failed: false }
-        .Err(Trouble { why }) => Ending { stats: p.stats, why: .Some(why), failed: true }
+        .Ok(why) => Ending { stats: p.stats, notes, why: move why, failed: false }
+        .Err(Trouble { why }) => Ending { stats: p.stats, notes, why: .Some(why), failed: true }
     }
+}
+
+/// Asks for a track, unless it cannot be read.
+priv fn Player.follow(mut p: Player, mut e: Exchange, catalog: Catalog, i: u64, video: bool) requires i < catalog.tracks.len() {
+    let name = catalog.tracks[i].name.clone()
+    let unpacker = Unpacker.new(catalog, catalog.tracks[i]) catch {
+        MediaError { why } => {
+            p.notes.push("cannot read ${printable(name)}: $why")
+            return
+        }
+    }
+    let track = e.session.subscribe(catalog.namespace_of(catalog.tracks[i]), name, .NextGroup)
+    p.feeds.push(Feed { video, name, track, unpacker, timeline: Timeline.new(), over: false })
+}
+
+/// Whether a picture, or else sound, is still coming.
+priv fn Player.has(p: Player, video: bool) -> bool {
+    for f in p.feeds { if f.video == video && !f.over { return true } }
+    false
+}
+
+priv fn Player.no_speaker(mut p: Player, why: str) {
+    p.sound.silent = true
+    p.notes.push("no speaker: ${printable(why)}")
 }
 
 priv struct Trouble { why: str }
 
 /// Returns why the broadcast is over, or none if the user quit.
 priv fn Player.run(mut p: Player, mut link: bloodyquic.Link, mut e: Exchange, t: Terminal) -> Option<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc, bloodymoq.codec.Native }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc, bloodymoq.codec.Native, bloodymoq.speaker.Native }
     fails { Trouble }
 {
+    if p.feeds.len() == 0 { fail Trouble { why: "there is nothing that we can play" } }
     let more = false
     while true {
         let now = now_ms()
@@ -96,14 +178,21 @@ priv fn Player.run(mut p: Player, mut link: bloodyquic.Link, mut e: Exchange, t:
         if e.session.failure() is .Some(v) { fail Trouble { why: "the server broke a rule: ${v.why}" } }
         if e.ended is .Some(why) { fail Trouble { why: why_ended(why) } }
         if p.over is .None && now - p.heard > PATIENCE_MS { fail Trouble { why: "nothing has come for 10 seconds" } }
-        for k in t.pressed() { if k == .Quit { return .None } }
+        for k in t.pressed() {
+            match k {
+                .Quit => return .None
+                .Mute => p.toggle_mute(now)
+            }
+        }
 
         p.pace(now)
+        p.listen(mut e, now)
         more = p.decode(mut e, now)?
+        p.measure(now)
         p.present(now)
         p.look(t, now)
         if p.quit { return .None }
-        if p.over is .Some((since, why)) && p.played_out(now, since, e.session.unfinished(p.track).len() > 0) { return .Some(why.clone()) }
+        if p.over is .Some((since, why)) && p.played_out(now, since, p.coming(e)) { return .Some(why.clone()) }
     }
     .None
 }
@@ -115,65 +204,216 @@ priv fn Player.wake(p: Player, now: i64) -> i64 {
     std.num.clamp<i64>(now + next.pts - at, now, until)
 }
 
-priv fn Player.played_out(p: Player, now: i64, since: i64, coming: bool) -> bool {
-    if now - since > STRAGGLING_MS + PATIENCE_MS { return true }
-    if coming && now - since <= STRAGGLING_MS || now - since < LOOK { return false }
-    p.pictures.len() == 0 && (p.timeline.waiting() == 0 || p.pacer.position(now) is .None)
+/// Whether a stream with something for us is still open.
+priv fn Player.coming(p: Player, e: Exchange) -> bool {
+    for f in p.feeds { if e.session.unfinished(f.track).len() > 0 { return true } }
+    false
 }
 
-priv fn Player.end(mut p: Player, now: i64, why: str) {
-    if p.over is .Some(_) { return }
+priv fn Player.played_out(p: Player, now: i64, since: i64, coming: bool) -> bool needs { bloodymoq.speaker.Native } {
+    if now - since > STRAGGLING_MS + PATIENCE_MS { return true }
+    if coming && now - since <= STRAGGLING_MS || now - since < LOOK { return false }
+    if p.pacer.position(now) is .None { return true }
+    for f in p.feeds { if f.timeline.waiting() > 0 { return false } }
+    p.pictures.len() == 0 && p.queued() == 0 && p.sound.ahead.len() == 0
+}
+
+/// How many milliseconds of sound the speaker still has.
+priv fn Player.queued(p: Player) -> i64 needs { bloodymoq.speaker.Native } { if p.sound.speaker is .Some(k) { k.queued() } else { 0 } }
+
+/// One track is over. When all are, so is the broadcast.
+priv fn Player.end(mut p: Player, i: u64, now: i64, why: str) {
+    if p.feeds[i].over { return }
+    p.feeds[i].over = true
+    if !p.feeds[i].video { p.pacer.audio_over() }
+    if p.has(true) || p.has(false) { return }
     p.over = .Some((now, why.clone()))
     // Play what there is without waiting for more.
     p.pacer.finish()
 }
 
+priv fn Player.find(p: Player, track: u64) -> Option<u64> {
+    for i in 0..p.feeds.len() { if p.feeds[i].track == track { return .Some(i) } }
+    .None
+}
+
 priv fn Player.take(mut p: Player, event: bloodymoq.moqt.Event, now: i64) fails { Trouble } {
     match event {
-        .Object { track, object } if track == p.track => p.arrive(object, now)
-        .Object { object, .. } => if leaves_out(object, p.name) { p.end(now, "the broadcast no longer has the picture") }
-        .Subscribed { track, properties, .. } => if track == p.track {
-            p.heard = now
-            p.unpacker.learn(properties)
+        .Object { track, object } => if p.find(track) is .Some(i) { p.arrive(i, object, now) } else {
+            for i in 0..p.feeds.len() { if leaves_out(object, p.feeds[i].name) { p.end(i, now, "the broadcast no longer has it") } }
         }
-        .Done { track, code, reason } => if track == p.track { p.end(now, with_reason("the broadcast ended (code $code)", reason)) }
-        .Refused { track, code, reason } => if track == p.track { fail Trouble { why: with_reason("the server refused the picture (code $code)", reason) } }
+        .Subscribed { track, properties, .. } => if p.find(track) is .Some(i) {
+            p.heard = now
+            p.feeds[i].unpacker.learn(properties)
+        }
+        .Done { track, code, reason } => if p.find(track) is .Some(i) { p.end(i, now, with_reason("the broadcast ended (code $code)", reason)) }
+        .Refused { track, code, reason } => if p.find(track) is .Some(i) {
+            let why = with_reason("the server refused ${printable(p.feeds[i].name)} (code $code)", reason)
+            // The picture can do without sound.
+            if p.feeds[i].video || !p.has(true) { fail Trouble { why } }
+            p.end(i, now, why)
+            p.notes.push(why.clone())
+        }
         .Ready | .Cut { .. } | .Leaving { .. } => {}
     }
 }
 
-priv fn Player.arrive(mut p: Player, o: bloodymoq.moqt.Object, now: i64) {
+priv fn Player.arrive(mut p: Player, i: u64, o: bloodymoq.moqt.Object, now: i64) {
     p.heard = now
     if o.status != .Normal { return }
-    let samples = p.unpacker.unpack(o) catch {
+    let samples = p.feeds[i].unpacker.unpack(o) catch {
         _ => {
             p.stats.damaged += 1
             return
         }
     }
     let last = samples[samples.len() - 1].pts
+    let config = p.feeds[i].unpacker.config.clone()
     // Late ones say nothing about how far the broadcast is.
-    if p.timeline.push(Piece { group: o.group, id: o.id, config: p.unpacker.config.clone(), samples }) == .Newest { p.pacer.video_arrived(last) }
+    if p.feeds[i].timeline.push(Piece { group: o.group, id: o.id, config, samples }) != .Newest || p.feeds[i].over { return }
+    if p.feeds[i].video { p.pacer.video_arrived(last) } else { p.pacer.audio_arrived(last) }
 }
 
-priv fn Player.pace(mut p: Player, now: i64) needs { bloodymoq.codec.Native } {
+/// Moves the clock on, and the sound with it.
+priv fn Player.pace(mut p: Player, now: i64) needs { bloodymoq.codec.Native, bloodymoq.speaker.Native } {
     match p.pacer.tick(now) {
-        .None | .Start => {}
-        .Pause => p.stats.stalls += 1
+        .None => {}
+        .Start => if p.sound.speaker is .Some(k) { k.pause(false) }
+        .Pause => {
+            p.stats.stalls += 1
+            if p.sound.speaker is .Some(k) { k.pause(true) }
+        }
         .Resync => {
-            let _ = p.timeline.jump()
+            for i in 0..p.feeds.len() { let _ = p.feeds[i].timeline.jump() }
             p.stats.dropped += p.pictures.len()
             while p.pictures.pop_front() is .Some(old) { old.release() }
+            if std.mem.take(mut p.sound.speaker) is .Some(k) {
+                k.pause(true)
+                k.clear()
+                p.sound.speaker = .Some(move k)
+            }
+            p.sound.ahead.clear()
+        }
+    }
+    let queued = p.queued()
+    if queued > 0 { p.pacer.follow_audio(now, p.sound.end - queued) }
+}
+
+/// Decodes all the sound whose turn it is, and queues it.
+priv fn Player.listen(mut p: Player, mut e: Exchange, now: i64) needs { bloodymoq.codec.Native, bloodymoq.speaker.Native } {
+    for i in 0..p.feeds.len() {
+        if p.feeds[i].video { continue }
+        while p.feeds[i].timeline.next(p.pacer.position(now), e.session.unfinished(p.feeds[i].track)) is .Some(step) {
+            match step {
+                .Skip { before } => e.session.abandon(p.feeds[i].track, before)
+                .Play { piece } => p.decode_sound(piece) catch {
+                    Trouble { why } => {
+                        p.notes.push(why.clone())
+                        p.end(i, now, why)
+                        return
+                    }
+                }
+            }
         }
     }
 }
 
+priv fn Player.decode_sound(mut p: Player, piece: Piece) needs { bloodymoq.codec.Native, bloodymoq.speaker.Native } fails { Trouble } {
+    if p.sound.decoder is .None || piece.config.view_of() != p.sound.config.view_of() {
+        if std.mem.take(mut p.sound.decoder) is .Some(old) { old.close() }
+        p.sound.decoder = .Some(bloodymoq.codec.AudioDecoder.open(piece.config) catch { _ => fail Trouble { why: "no sound: its configuration makes no sense" } })
+        p.sound.config = piece.config.clone()
+    }
+    for s in piece.samples {
+        let sent = if p.sound.decoder is .Some(d) { d.send(s.bytes, s.pts) } else { true }
+        if !sent { p.stats.damaged += 1 }
+        while true {
+            let got: Option<bloodymoq.codec.Sound> = if p.sound.decoder is .Some(d) { d.receive(mut p.sound.samples) catch { _ => fail Trouble { why: "no sound: the decoder gave up" } } } else { .None }
+            let Some(block) = got else { break }
+            p.queue_sound(block)
+        }
+    }
+}
+
+/// Queues the decoded samples, opening the sound card for the first ones.
+priv fn Player.queue_sound(mut p: Player, s: bloodymoq.codec.Sound) needs { bloodymoq.speaker.Native } {
+    if s.rate == 0 || s.channels == 0 || s.channels > 8 { return }
+    let n = s.frames * s.channels.to_u64()
+    let fits = if p.sound.speaker is .Some(k) { k.rate == s.rate && k.channels == s.channels } else { false }
+    if !fits && !p.sound.silent {
+        if std.mem.take(mut p.sound.speaker) is .Some(old) { old.close() }
+        let opened = try bloodymoq.speaker.Speaker.open(s.rate, s.channels)
+        match move opened {
+            .Ok(k) => {
+                // A new card starts paused. If the clock is already running, so must it.
+                if p.pacer.is_running() { k.pause(false) }
+                let muted = try k.set_muted(p.sound.muted)
+                p.sound.speaker = .Some(move k)
+                if muted is .Err(err) { p.no_speaker(err.message) }
+            }
+            .Err(err) => p.no_speaker(err.message)
+        }
+    }
+    if std.mem.take(mut p.sound.speaker) is .Some(k) {
+        let silence = if k.queued() > 0 { hole_of(s, p.sound.end) } else { 0 }
+        let played = try {
+            if silence > 0 { k.play(std.Vec.filled<f32>(silence * s.channels.to_u64(), 0.0))? }
+            k.play(p.sound.samples[..n])?
+        }
+        if played is .Err(err) {
+            k.close()
+            p.no_speaker(err.message)
+        } else { p.sound.speaker = .Some(move k) }
+    }
+    let wave: Vec<f32> = []
+    if p.sound.silent { for i in 0..s.frames { wave.push(p.sound.samples[i * s.channels.to_u64()]) } }
+    let power = bloodymoq.meter.Power.of(p.sound.samples[..n], s.channels.to_u64())
+    p.sound.ahead.push_back(Heard { pts: s.pts, ms: s.frames.to_f64() * 1000.0 / s.rate.to_f64(), power, wave })
+    p.sound.end = s.pts + (s.frames * 1000 / s.rate.to_u64()).to_i64()
+}
+
+priv fn hole_of(s: bloodymoq.codec.Sound, end: i64) -> u64 { bloodymoq.speaker.hole(s.pts, end, s.rate) }
+
+/// Moves the meter and the waveform on to what is heard now.
+priv fn Player.measure(mut p: Player, now: i64) {
+    let Some(at) = p.pacer.position(now) else {
+        p.sound.meter = bloodymoq.meter.Meter.new()
+        p.sound.wave.clear()
+        return
+    }
+    while true {
+        let due = if p.sound.ahead.front() is .Some(next) { next.pts <= at } else { false }
+        if !due { return }
+        if p.sound.ahead.pop_front() is .Some(h) {
+            p.sound.meter.feed(h.power, h.ms)
+            for x in h.wave { p.sound.wave.push(x) }
+            let n = p.sound.wave.len()
+            if n > WAVE_SAMPLES { p.sound.wave = p.sound.wave.view_of()[n - WAVE_SAMPLES..].to_vec() }
+        }
+    }
+}
+
+priv fn Player.toggle_mute(mut p: Player, now: i64) needs { std.sys.Stdio, bloodymoq.speaker.Native } {
+    p.sound.muted = !p.sound.muted
+    if std.mem.take(mut p.sound.speaker) is .Some(k) {
+        let changed = try k.set_muted(p.sound.muted)
+        if changed is .Err(err) {
+            k.close()
+            p.no_speaker(err.message)
+        } else { p.sound.speaker = .Some(move k) }
+    }
+    p.draw(now)
+}
+
 /// Decodes the next frames, if there is room for more pictures. Returns whether more can be done.
 priv fn Player.decode(mut p: Player, mut e: Exchange, now: i64) -> bool needs { bloodymoq.codec.Native } fails { Trouble } {
-    if p.pictures.len() >= AHEAD { return false }
-    match p.timeline.next(p.pacer.position(now), e.session.unfinished(p.track)) {
+    if p.pictures.len() >= AHEAD || p.feeds.len() == 0 || !p.feeds[0].video { return false }
+    match p.feeds[0].timeline.next(p.pacer.position(now), e.session.unfinished(p.feeds[0].track)) {
         .None => return false
-        .Some(.Skip { before }) => e.session.abandon(p.track, before)
+        .Some(.Skip { before }) => {
+            p.stats.given_up += 1
+            e.session.abandon(p.feeds[0].track, before)
+        }
         .Some(.Play { piece }) => {
             p.configure(piece.config)?
             for s in piece.samples {
@@ -233,35 +473,49 @@ priv fn Player.present(mut p: Player, now: i64) needs { std.sys.Stdio, bloodymoq
     p.full_range = picture.full_range
     picture.release()
     p.stats.shown += 1
-    p.draw()
+    p.draw(now)
 }
 
 priv fn Player.line(p: Player) -> str {
-    let state = if p.shape.0 == 0 { "waiting for the picture" } else if p.over is .None && !p.pacer.is_running() { "waiting for more" } else { "${p.shape.0}x${p.shape.1}" }
-    " ${p.title}  $state  ${p.stats.shown} shown, ${p.stats.dropped + p.timeline.dropped} dropped, ${p.stats.stalls} stalls  q quits"
+    let (width, height) = p.shape
+    let state = if p.over is .None && p.drawn > 0 && !p.pacer.is_running() { "waiting" } else if width > 0 { "${width}x${height}" } else if p.has(true) { "waiting" } else { "sound only" }
+    let (left, right) = p.sound.meter.levels()
+    let sound = if p.sound.ahead.len() == 0 && p.sound.decoder is .None { "no sound" } else {
+        let how = if p.sound.silent { "drawn" } else if p.sound.muted { "muted" } else { "sound" }
+        "$how L${bar(left, BAR)} R${bar(right, BAR)}"
+    }
+    let dropped = p.stats.dropped
+    for f in p.feeds { dropped += f.timeline.dropped }
+    " ${p.title}  $state  $sound  ${p.stats.shown} shown, ${dropped} dropped, ${p.stats.given_up} cut, ${p.stats.stalls} stalls  m mutes, q quits"
 }
 
-priv fn Player.draw(mut p: Player) needs { std.sys.Stdio } {
+priv fn Player.draw(mut p: Player, now: i64) needs { std.sys.Stdio } {
     let (columns, rows) = p.window
     let (width, height) = p.shape
+    let below: Vec<Vec<u8>> = []
+    if p.sound.silent && p.has(false) && rows > 2 * WAVE_ROWS { below = waveform(p.sound.wave, columns) }
+    p.status = p.line()
+    below.push(std.bytes.of_str(p.status))
     let picture: Vec<Vec<u8>> = []
-    if width > 0 && height > 0 && p.luma.len() == width * height && rows > 1 && columns > 0 {
-        let (across, down) = fit(p.aspect, columns, rows - 1)
+    if width > 0 && height > 0 && p.luma.len() == width * height && rows > below.len() && columns > 0 {
+        let (across, down) = fit(p.aspect, columns, rows - below.len())
         picture = ascii(p.luma, width, height, across, down, p.full_range)
     }
-    p.status = p.line()
+    p.drawn = now
     // There is nobody left to see it.
-    if (try std.sys.Stdio.write_out(compose(picture, p.status, columns, rows))) is .Err(_) { p.quit = true }
+    if (try std.sys.Stdio.write_out(compose(picture, below, columns, rows))) is .Err(_) { p.quit = true }
 }
 
 /// Draws again if the window has changed, or if there is news while the picture stands still.
 priv fn Player.look(mut p: Player, t: Terminal, now: i64) needs { std.sys.Stdio, std.sys.Tty } {
-    if now - p.looked < LOOK { return }
-    p.looked = now
-    let window = t.size()
-    if window != p.window {
-        p.window = window
-        let _ = try std.sys.Stdio.write_out("\u{1b}[2J")
-        p.draw()
-    } else if p.line() != p.status { p.draw() }
+    if now - p.looked >= LOOK {
+        p.looked = now
+        let window = t.size()
+        if window != p.window {
+            p.window = window
+            let _ = try std.sys.Stdio.write_out("\u{1b}[2J")
+            p.draw(now)
+        } else if now - p.drawn >= LOOK && p.line() != p.status { p.draw(now) }
+    }
+    if now - p.drawn >= METER_MS && p.pacer.is_running() && p.sound.ahead.len() > 0 { p.draw(now) }
 }

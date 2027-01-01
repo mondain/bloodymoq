@@ -1,6 +1,6 @@
 # bloodymoq: a Media over QUIC player in Blood
 
-Status: approved 2026-12-31. Milestones 1 to 3 work, tested against the Red5 relay on that date: the program plays a broadcast's picture as ASCII, without sound yet, lists its tracks, or receives them and reports. Ten minutes each of CMAF and LOC came whole, 92,235 objects, none more than 36 ms later than the quickest. Milestone 4 is next.
+Status: approved 2026-12-31. Milestones 1 to 4 work, tested against the Red5 relay on that date: the program plays a broadcast's picture as ASCII with its sound, lists its tracks, or receives them and reports. Ten minutes each of CMAF and LOC came whole, 92,235 objects, none more than 36 ms later than the quickest. In a clip of flashes and beeps, sound was 11 ms ahead of the picture as measured, which is about 32 ms of the player's own, steady for a minute with and without 2% loss. Milestone 5 is next.
 
 ## Intent
 
@@ -56,7 +56,7 @@ Publishing, other drafts, DRM, seeking and replay, LOCMAF, switching between qua
 | `tally`, `receive` | Count what came, what is missing and how late it was, without playing it |
 | `timeline` | Orders objects across streams, drops what is too late |
 | `ascii` | A luma plane in, characters out |
-| `codec`, `pacer`, `speaker` | From `bloodyvid` |
+| `codec`, `pacer`, `meter`, `speaker` | From `bloodyvid` |
 | `terminal` | Alternate screen, size, keys, restore on exit. Keys come from `/dev/tty`, opened separately so that the shell's own input is left alone |
 | `player`, `main` | The loop and the command line |
 
@@ -83,7 +83,7 @@ Objects can arrive before the SUBSCRIBE_OK that names their alias, so unknown al
 - **LOC:** one frame per object. Timestamp is property 0x10 in Timescale 0x08 units; video config is 0x0D and audio config 0x0F. moqxr sends both on every object, with length-prefixed video. LOC also allows video with start codes and no config at all, so `codec.c` must accept an empty config for H.264; `bloodyvid`'s copy refuses it.
 - **CMAF:** read avcC and esds from the init segment; then `tfdt`, `tfhd`, `trun` and `mdat` from each object. All samples in all `moof`/`mdat` pairs of an object are played. moqy handles only a single `mdat`.
 - Both produce `bloodyvid`'s packet: milliseconds, decode order, a keyframe flag and bytes.
-- **Ordering:** play groups in order. When a newer group is ready and the current one has nothing to show by its deadline, drop the rest of the current group and send STOP_SENDING on its streams. When an object is missing inside a group, nothing more is decoded until the next key frame, so there is a short freeze rather than a smeared picture.
+- **Ordering:** play groups in order. When a newer group is ready and the current one has nothing to show by its deadline, drop the rest of the current group and send STOP_SENDING on its streams. When an object is missing inside a group, nothing more is decoded until the next key frame, so there is a short freeze rather than a smeared picture. Sound that is missing becomes silence of the same length, so that what follows stays on time.
 
 ### Display
 
@@ -106,7 +106,7 @@ Objects can arrive before the SUBSCRIBE_OK that names their alias, so unknown al
 | `-w`, `--waveform` | Draw the sound and do not open the speaker |
 | `--insecure-skip-verify` | Accept any certificate, for a local test relay |
 
-Keys: `m` mutes, `q`, Esc and Ctrl-C quit. If no sound device opens, it uses the waveform. On exit it prints frames shown, dropped and stalls, as `bloodyvid` does.
+Keys: `m` mutes, `q`, Esc and Ctrl-C quit. If no sound device opens, it uses the waveform. Sound that cannot be decoded or is refused does not stop the picture, and a broadcast of sound alone plays too. On exit it prints frames shown and dropped, groups cut short and stalls.
 
 ### The loop
 

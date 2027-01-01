@@ -10,6 +10,10 @@ pub struct Args {
     list: bool,
     @cli.Command(short: "b", default: "300", value_name: "MS", help: "How far to stay behind live, in milliseconds")
     buffer: u64,
+    @cli.Command(short: "m", help: "Start muted")
+    mute: bool,
+    @cli.Command(short: "w", help: "Draw the sound instead of playing it")
+    waveform: bool,
     @cli.Command(short: "r", default: "0", value_name: "SECONDS", help: "Receive the picture and sound for this long without playing them, then report")
     receive: u64,
     @cli.Command(positional: true, help: "moqt://host[:port][/path]")
@@ -45,7 +49,9 @@ pub fn main() -> u8 needs { std.sys.Tty, std.sys.Signals, std.os.Libc, std.sys.E
     let _ = e.session.subscribe(home, "catalog", .Current)
     let result = match wait(mut link, mut e, home, std.sys.Clock.now() + PATIENCE) {
         .Found { catalog } if args.receive > 0 => receive(mut link, mut e, catalog, args.receive)
-        .Found { catalog } if plays => provide { bloodymoq.codec.Native } { show(mut link, mut e, catalog, args.broadcast, std.num.min<u64>(args.buffer, MAX_BUFFER)) }
+        .Found { catalog } if plays => provide { bloodymoq.codec.Native, bloodymoq.speaker.Native } {
+            show(mut link, mut e, catalog, args.broadcast, Options { buffer: std.num.min<u64>(args.buffer, MAX_BUFFER).to_i64(), mute: args.mute, waveform: args.waveform })
+        }
         .Found { catalog } => {
             print_tracks(catalog)
             0
@@ -168,22 +174,23 @@ priv fn wait(mut link: bloodyquic.Link, mut e: Exchange, home: [str], patience: 
     last
 }
 
-/// Plays the picture, and then says how that went.
-priv fn show(mut link: bloodyquic.Link, mut e: Exchange, catalog: Catalog, title: str, buffer: u64) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Signals, std.os.Libc, bloodymoq.codec.Native }
+/// Plays the picture and the sound, and then says how that went.
+priv fn show(mut link: bloodyquic.Link, mut e: Exchange, catalog: Catalog, title: str, options: Options) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Signals, std.os.Libc, bloodymoq.codec.Native, bloodymoq.speaker.Native }
 {
     let choice = choose(catalog)
-    let Some(i) = choice.video else {
+    if choice.video is .None && choice.audio is .None {
         for line in choice.skipped { std.sys.Stdio.eprintln("skipped $line") }
-        return complain("there is no picture that we can play")
+        return complain("there is nothing that we can play")
     }
     // The usual buffer holds less than a large key frame. If there can be no more, we make do.
     let _ = try std.os.set_option(link.fd, SOL_SOCKET, SO_RCVBUF, 4 << 20)
     let t = Terminal.open() catch { NoTerminal { why } => return complain(why) }
-    let end = play(mut link, mut e, t, catalog, i, printable(title), buffer)
+    let end = play(mut link, mut e, t, catalog, choice, printable(title), options)
     t.close()
     for line in choice.skipped { std.sys.Stdio.eprintln("skipped $line") }
-    std.sys.Stdio.eprintln("${end.stats.shown} frames shown, ${end.stats.dropped} dropped, ${end.stats.stalls} stalls, ${end.stats.damaged} damaged")
+    for line in end.notes { std.sys.Stdio.eprintln(line) }
+    std.sys.Stdio.eprintln("${end.stats.shown} frames shown, ${end.stats.dropped} dropped, ${end.stats.given_up} groups cut short, ${end.stats.stalls} stalls, ${end.stats.damaged} damaged")
     if end.why is .Some(why) { if end.failed { return complain(why) } else { std.sys.Stdio.eprintln(why) } }
     0
 }
@@ -203,6 +210,8 @@ priv fn receive(mut link: bloodyquic.Link, mut e: Exchange, catalog: Catalog, se
     let until = std.sys.Clock.now() + seconds * SECOND
     let trouble: Option<str> = if r.is_over() { .Some("there is nothing to receive") } else { .None }
     let told: u64 = 0
+    // Ask before the first wait: if the server has nothing to say, nothing else would end that wait.
+    e.pass(std.sys.Clock.now())
     while trouble is .None && std.sys.Clock.now() < until {
         link.turn(mut e.quic, std.num.min<u64>(until, e.session.deadline() ?? until)) catch { err => trouble = .Some("the network failed: ${err}") }
         e.pass(std.sys.Clock.now())

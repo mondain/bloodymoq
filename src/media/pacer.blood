@@ -58,6 +58,9 @@ priv fn begin(mut p: Pacer, pts: i64) {
     if p.state is .Buffering { from: .None } { p.state = .Buffering { from: .Some(pts) } }
 }
 
+/// No more sound will come, so the picture leads.
+pub fn Pacer.audio_over(mut p: Pacer) { p.audio = .None }
+
 /// No more media will come, so play what is left without waiting for more.
 pub fn Pacer.finish(mut p: Pacer) { p.finished = true }
 

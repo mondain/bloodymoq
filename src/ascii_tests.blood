@@ -36,7 +36,7 @@ test "the picture keeps its shape" {
 }
 
 test "a frame fills the window and never scrolls it" {
-    let out = std.text.from_utf8_lossy(compose([b"ab".to_vec(), b"cd".to_vec()], "status line", 6, 4))
+    let out = std.text.from_utf8_lossy(compose([b"ab".to_vec(), b"cd".to_vec()], [b"status line".to_vec()], 6, 4))
     // Home, the picture in the middle of three lines, then the status cut to the width. A full line
     // is not cleared behind, as that would take its last character.
     assert out == "\u{1b}[H  ab\u{1b}[K\r\n  cd\u{1b}[K\r\n\u{1b}[K\r\nstatus"
@@ -46,8 +46,33 @@ test "a window too small for anything is no trouble" {
     for (c, r) in [(0u64, 0u64), (1, 1), (1, 0), (0, 5), (2, 1)] {
         let lines: Vec<Vec<u8>> = []
         if r > 1 && c > 0 { lines.push(b"a".to_vec()) }
-        let _ = compose(lines, "status", c, r)
+        let _ = compose(lines, [b"status".to_vec()], c, r)
+        let _ = compose(lines, waveform([0.5f32], c), c, r)
         let (w, h) = fit(1.5, c, r)
         assert w >= 1 && h >= 1
     }
+}
+
+test "several lines can stand under the picture" {
+    let out = std.text.from_utf8_lossy(compose([b"ab".to_vec()], [b"one".to_vec(), b"two".to_vec()], 4, 3))
+    assert out == "\u{1b}[H ab\u{1b}[K\r\none\u{1b}[K\r\ntwo\u{1b}[K"
+}
+
+fn wave(samples: [f32], columns: u64) -> str {
+    let lines: Vec<str> = []
+    for l in waveform(samples, columns) { lines.push(std.text.from_utf8_lossy(l)) }
+    std.text.join(lines, "/")
+}
+
+test "the waveform shows the peaks along the sound" {
+    assert wave([0.0f32, 0.2, -0.5, 1.0, 0.0, -0.75], 3) == " | / ||/ ||/|||/==="
+    assert wave([], 2) == "  /  /  /  /=="
+    // Fewer samples than columns, and louder than is allowed.
+    assert wave([9.0f32], 2) == "||/||/||/||/=="
+    assert waveform([0.5f32], 0).len() == 5
+}
+
+test "a level is a bar between marks" {
+    assert bar(0.0, 5) == "[     ]" && bar(1.0, 5) == "[#####]" && bar(0.5, 4) == "[##  ]"
+    assert bar(0.01, 5) == "[     ]" && bar(7.0, 3) == "[###]"
 }

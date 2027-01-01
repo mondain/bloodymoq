@@ -1,0 +1,51 @@
+namespace bloodymoq.speaker
+
+/// A paused speaker on SDL's fake sound card, which never takes from the queue.
+priv fn speaker() -> Speaker needs { Native } fails { Error } {
+    let _ = Native.force_hint(c"SDL_AUDIODRIVER", c"dummy", 2)
+    if Native.init(0x10) != 0 { fail Error { message: "init" } }
+    Speaker.open(48000, 2)?
+}
+
+test "muting swaps the queued sound for silence without losing time" {
+    provide { Native } {
+        let s = speaker()?
+        s.play([0.5f32, 0.5, 0.25, 0.25])?
+        let before = Native.queued_audio(s.device)
+        assert before == 16
+        s.set_muted(true)?
+        assert s.pending() == [0.0f32, 0.0, 0.0, 0.0]
+        assert Native.queued_audio(s.device) == before
+        s.play([0.75f32, 0.75])?
+        assert s.pending() == [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0]
+        s.set_muted(false)?
+        assert s.pending() == [0.5f32, 0.5, 0.25, 0.25, 0.75, 0.75]
+        assert Native.queued_audio(s.device) == 24
+        s.close()
+        stop()
+    }
+}
+
+test "clearing forgets the queued sound" {
+    provide { Native } {
+        let s = speaker()?
+        s.play([0.5f32, 0.5])?
+        s.clear()
+        assert s.pending().is_empty()
+        s.set_muted(true)?
+        assert Native.queued_audio(s.device) == 0
+        s.close()
+        stop()
+    }
+}
+
+test "a hole in the sound becomes silence, so that what follows stays on time" {
+    // At 48 kHz the sound so far ends at 1000 ms.
+    assert hole(1000, 1000, 48000) == 0
+    // Timestamps are rounded to milliseconds.
+    assert hole(1002, 1000, 48000) == 0 && hole(998, 1000, 48000) == 0
+    assert hole(1021, 1000, 48000) == 1008
+    assert hole(900, 1000, 48000) == 0
+    // A jump this far is not a hole.
+    assert hole(5000, 1000, 48000) == 0 && hole(i64.MAX, -5, 48000) == 0
+}

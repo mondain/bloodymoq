@@ -1,17 +1,17 @@
 /// `bloodymoq`: a Media over QUIC player for the terminal.
 Package {
     name: "bloodymoq"
-    version: "0.3.0"
+    version: "0.4.0"
     toolchain: "0.0.29"
     entry: "bloodymoq.main"
     src: "src"
     caps: [.Fs, .Net, .Clock, .Random, .Stdio, .Env, .Tty, .Process]
     ffi: Ffi {
-        symbols: ["bv_*"]
+        symbols: ["bv_*", "SDL_*"]
         linux: Link {
             c_sources: ["c/codec.c"]
             c_flags: ["-std=gnu11", "-Wall", "-Wextra"]
-            libs: ["avcodec", "avutil"]
+            libs: ["avcodec", "avutil", "SDL2"]
             ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
         }
     }
