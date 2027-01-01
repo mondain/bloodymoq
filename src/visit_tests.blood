@@ -140,6 +140,17 @@ test "nothing is asked or said after the end" {
     assert asked(mut l).len() == 0
 }
 
+test "if it cannot connect, it says what may help" {
+    let l = Visit.new("https://relay.test/moq", "live/x", (80, 24), 0)
+    let _ = asked(mut l)
+    l.failed("Opening handshake failed.", 0)
+    assert asked(mut l) == [Ask.Say { text: "the connection failed: Opening handshake failed. If the relay is on your own network, allow this page to reach the local network in the browser's site settings", bad: true }]
+    // Once connected, that was not it.
+    let l = connected()
+    l.failed("Connection lost.", 0)
+    assert asked(mut l) == [Ask.Say { text: "the connection failed: Connection lost.", bad: true }]
+}
+
 test "a server that breaks the rules is left" {
     let l = connected()
     l.arrive(l.incoming(false), [0x0f], false, 0)
