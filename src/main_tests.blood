@@ -1,0 +1,46 @@
+namespace bloodymoq
+
+fn object(id: u64, properties: [bloodymoq.moqt.Pair], payload: str) -> bloodymoq.moqt.Event {
+    .Object { track: 0, object: bloodymoq.moqt.Object { group: 1, subgroup: 0, id, status: .Normal, properties: properties.to_vec(), payload: std.bytes.of_str(payload) } }
+}
+
+fn compressed(by: u64) -> Vec<bloodymoq.moqt.Pair> { [bloodymoq.moqt.Pair { kind: 0x78, value: .Number { n: by } }] }
+
+const SMALL: str = r#"{"version":"1","tracks":[{"name":"v","packaging":"loc"}]}"#
+
+test "the first object of a group is the catalog, and the ones after it are not" {
+    assert look(object(0, [], SMALL), ["live"]) is .Found { catalog } && catalog.tracks.len() == 1
+    assert look(object(1, [], SMALL), ["live"]) is .Nothing
+    assert look(.Ready, ["live"]) is .Nothing
+}
+
+test "what goes wrong is said plainly" {
+    assert look(object(0, [], "{}"), ["live"]) is .Failed { .. }
+    assert look(object(0, compressed(1), SMALL), ["live"]) == .Failed { why: "the catalog is compressed, which we cannot read yet" }
+    assert look(object(0, compressed(0), SMALL), ["live"]) is .Found { .. }
+    assert look(.Subscribed { track: 0, largest: .None, properties: compressed(1) }, ["live"]) is .Failed { .. }
+    assert look(.Refused { track: 0, code: 16, reason: "gone\u{1b}" }, ["live"]) == .Failed { why: "the server has no such broadcast: gone?" }
+    assert look(.Refused { track: 0, code: 1, reason: "" }, ["live"]) == .Failed { why: "the server refused (code 1)" }
+    assert look(.Done { track: 0, code: 2, reason: "" }, ["live"]) == .Ending { why: "the broadcast ended (code 2)" }
+    assert look(.Leaving { uri: "" }, ["live"]) == .Failed { why: "the server is shutting down" }
+}
+
+/// What the Red5 relay sent on 2026-12-31 for a clip that moqxr 0.4.26 published as LOC.
+const RELAYED: str = r#"{"version":"draft-02","generatedAt":1798777704491,"tracks":[{"name":"vide_1","packaging":"loc","role":"video","isLive":true,"renderGroup":1,"initRef":"vide_1-init","codec":"avc1.64001E","framerate":30,"timescale":15360,"bitrate":2000000,"width":640,"height":360},{"name":"soun_2","packaging":"loc","role":"audio","isLive":true,"renderGroup":1,"initRef":"soun_2-init","codec":"mp4a.40.2","timescale":48000,"bitrate":128000,"avgBitrate":128000,"samplerate":48000,"channelConfig":"2"}],"initDataList":[{"id":"vide_1-init","type":"track-property","data":"0x0D"},{"id":"soun_2-init","type":"track-property","data":"0x0F"}]}"#
+
+test "a relay may announce the end before the catalog itself, and send it without a fill" {
+    let s = bloodymoq.moqt.Session.new("red5.xrtc.xyz:4433", "")
+    let _ = s.subscribe(["live", "x"], "catalog", .Current)
+    s.opened(.None, 2)
+    s.opened(.Some(0), 0)
+    s.arrive(3, [0xaf, 0, 0, 0], false, 0)
+    s.arrive(0, [0x04, 0, 2, 0, 0, 0x0b, 0, 3, 2, 1, 0], false, 0)
+    let data: Vec<u8> = [0x59, 0, 0, 0x80, 0, 0, 0x82, 0x6a]
+    data.push_bytes(RELAYED)
+    s.arrive(7, data, true, 0)
+    let seen: Vec<Outcome> = []
+    while s.next_event() is .Some(e) { seen.push(look(e, ["live", "x"])) }
+    assert seen.len() == 4 && seen[0] is .Nothing && seen[1] is .Nothing && seen[2] is .Ending { .. }
+    assert seen[3] is .Found { catalog } && catalog.tracks.len() == 2 && catalog.tracks[1].name == "soun_2"
+    assert s.failure() is .None
+}

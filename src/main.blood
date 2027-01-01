@@ -1,0 +1,142 @@
+/// The command line.
+namespace bloodymoq
+
+@cli.Command(name: "bloodymoq", about: "List the tracks of a Media over QUIC broadcast.")
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(help: "Accept any certificate, for a test server")
+    insecure_skip_verify: bool,
+    @cli.Command(positional: true, help: "moqt://host[:port][/path]")
+    url: str,
+    @cli.Command(positional: true, help: "Its namespace, like live/stream1")
+    broadcast: str,
+}
+
+/// How long the server may take to come up with a catalog.
+priv const PATIENCE: u64 = 10_000_000_000
+/// How long objects may still be on their way after the server has announced the end.
+priv const STRAGGLING: u64 = 2_000_000_000
+priv const DOES_NOT_EXIST: u64 = 0x10
+/// The property that says how an object, or a whole track, is compressed (MSF section 12.1).
+priv const COMPRESSION: u64 = 0x78
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let args = cli.parse<Args>(std.os.args()) catch { u => return cli.report(u) }
+    let url = Url.parse(args.url) catch { e => return complain(explain(e)) }
+    let Some(home) = bloodymoq.moqt.split_namespace(args.broadcast) else { return complain("the broadcast must be like live/stream1") }
+    match list(url, home, !args.insecure_skip_verify) {
+        .Found { catalog } => {
+            let lines = std.bytes.Bytes.new()
+            for t in catalog.tracks { lines.push_str("${t.describe()}\n") }
+            let _ = try std.sys.Stdio.write_out(lines)
+            if catalog.tracks.len() == 0 { std.sys.Stdio.eprintln("the broadcast has no tracks") }
+            0
+        }
+        .Failed { why } | .Ending { why } => complain(why)
+        .Nothing => complain("no catalog came in time. Is anything being published as ${args.broadcast}?")
+    }
+}
+
+priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodymoq: $message")
+    1
+}
+
+priv fn explain(e: UrlError) -> str {
+    match e {
+        .Scheme => "the URL must start with moqt://"
+        .Host => "the URL has no host"
+        .Port => "the port must be 1 to 65535"
+    }
+}
+
+@derive(Eq, Show)
+priv enum Outcome {
+    Nothing
+    Found { catalog: Catalog }
+    /// There is no hope.
+    Failed { why: str }
+    /// Only what is already on its way will come.
+    Ending { why: str }
+}
+
+priv fn is_compressed(properties: [bloodymoq.moqt.Pair]) -> bool { (bloodymoq.moqt.number(properties, COMPRESSION) ?? 0) != 0 }
+
+/// What an event means to someone waiting for the catalog.
+priv fn look(e: bloodymoq.moqt.Event, home: [str]) -> Outcome {
+    let compressed = match e {
+        .Subscribed { properties, .. } => is_compressed(properties)
+        .Object { object, .. } => is_compressed(object.properties)
+        _ => false
+    }
+    if compressed { return .Failed { why: "the catalog is compressed, which we cannot read yet" } }
+    match e {
+        // The later objects of a group only change the first.
+        .Object { object, .. } if object.id == 0 && object.status == .Normal => {
+            let c = Catalog.read(object.payload, home) catch { CatalogError { why } => return .Failed { why: "bad catalog: $why" } }
+            .Found { catalog: c }
+        }
+        .Refused { code, reason, .. } => {
+            .Failed { why: with_reason(if code == DOES_NOT_EXIST { "the server has no such broadcast" } else { "the server refused (code $code)" }, reason) }
+        }
+        .Done { code, reason, .. } => .Ending { why: with_reason("the broadcast ended (code $code)", reason) }
+        .Leaving { .. } => .Failed { why: "the server is shutting down" }
+        _ => .Nothing
+    }
+}
+
+priv fn with_reason(what: str, reason: str) -> str { if reason == "" { what.clone() } else { "$what: ${printable(reason)}" } }
+
+priv fn why_ended(e: bloodyquic.Ending) -> str {
+    match e {
+        .ByUs => "the connection was closed"
+        .ByPeer { code, reason, .. } => with_reason("the server closed the connection (code $code)", reason)
+        .Broken { why, .. } => "the connection failed: ${printable(why)}"
+        .Silence => "the server does not answer"
+        .NoSharedVersion => "the server does not speak QUIC version 1"
+    }
+}
+
+/// Connects, and waits for the catalog.
+priv fn list(url: Url, home: [str], verify: bool) -> Outcome needs { std.sys.Fs, std.sys.TlsRoots, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let roots = if verify { tls.TrustStore.system() catch { _ => return .Failed { why: "cannot read the system's certificates" } } } else { tls.TrustStore.new() }
+    let entropy = std.sys.Random.bytes(bloodyquic.ENTROPY_LEN) catch { e => return .Failed { why: "no random numbers: ${e}" } }
+    let config = bloodyquic.Config { name: url.host.clone(), alpn: [ALPN.clone()], roots, wall: std.sys.Clock.wall(), verify }
+    let link = bloodyquic.Link.open(url.host, url.port) catch {
+        bloodyquic.LinkError.NoAddress => return .Failed { why: "${url.host} has no address we can reach" }
+        bloodyquic.LinkError.Io { error } => return .Failed { why: "cannot open a socket: ${error}" }
+    }
+    let start = std.sys.Clock.now()
+    let session = bloodymoq.moqt.Session.new(url.authority, url.path)
+    let _ = session.subscribe(home, "catalog", .Current)
+    let e = Exchange.new(bloodyquic.Connection.connect(move config, start, entropy), move session)
+    let found = wait(mut link, mut e, home, start + PATIENCE)
+    e.quic.close(0, "", std.sys.Clock.now())
+    link.flush(mut e.quic)
+    link.shut()
+    found
+}
+
+priv fn wait(mut link: bloodyquic.Link, mut e: Exchange, home: [str], patience: u64) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let until = patience
+    let last: Outcome = .Nothing
+    while std.sys.Clock.now() < until {
+        link.turn(mut e.quic, std.num.min<u64>(until, e.session.deadline() ?? until)) catch { err => return .Failed { why: "the network failed: ${err}" } }
+        e.pass(std.sys.Clock.now())
+        while e.session.next_event() is .Some(event) {
+            let o = look(event, home)
+            match o {
+                .Nothing => {}
+                .Ending { .. } => {
+                    until = std.num.min<u64>(until, std.sys.Clock.now() + STRAGGLING)
+                    last = move o
+                }
+                _ => return o
+            }
+        }
+        if e.session.failure() is .Some(v) { return .Failed { why: "the server broke a rule: ${v.why}" } }
+        if e.ended is .Some(why) { return .Failed { why: why_ended(why) } }
+    }
+    if !e.quic.is_confirmed() { return .Failed { why: why_ended(.Silence) } }
+    last
+}

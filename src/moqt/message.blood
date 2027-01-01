@@ -1,0 +1,185 @@
+/// The control messages a player sends, and those a publisher or relay may send it (draft 22
+/// section 9).
+namespace bloodymoq.moqt
+
+
+pub const SETUP: u64 = 0x2f00
+priv const SUBSCRIBE: u64 = 0x3
+priv const REQUEST_ERROR: u64 = 0x5
+priv const PATH: u64 = 0x1
+priv const AUTHORITY: u64 = 0x5
+priv const EXPIRES: u64 = 0x8
+priv const LARGEST_OBJECT: u64 = 0x9
+priv const FORWARD: u64 = 0x10
+priv const LOCATION_FILTER: u64 = 0x21
+priv const FILL_PARAMETERS: u64 = 0x23
+/// The reason to give for a request that we do not serve.
+pub const NOT_SUPPORTED: u64 = 0x3
+priv const REDIRECT: u64 = 0x34
+priv const MAX_REASON: u64 = 1024
+priv const MAX_URI: u64 = 8192
+
+/// A place in a track. Objects count up inside a group, and groups inside a track.
+@derive(Copy, Eq, Show)
+pub struct Location { pub group: u64, pub object: u64 }
+
+/// Where a subscription starts.
+@derive(Copy, Eq, Show)
+pub enum Start {
+    /// The group being sent now, from its first object.
+    Current
+    /// The next group, so that video starts with a keyframe.
+    NextGroup
+}
+
+@derive(Eq, Show)
+pub enum Message {
+    Setup
+    SubscribeOk { alias: u64, largest: Option<Location>, properties: Vec<Pair> }
+    RequestError { code: u64, retry: u64, reason: str }
+    PublishDone { code: u64, streams: u64, reason: str }
+    /// Something about a subscription changed. Nothing needs doing about it.
+    StateNotify
+    Goaway { uri: str, timeout: u64 }
+    /// The server asks something of us.
+    Request { kind: u64, id: u64 }
+}
+
+// Writing.
+
+priv fn put_message(mut out: std.bytes.Bytes, kind: u64, body: [u8]) requires body.len < 65536 {
+    put_vi64(mut out, kind)
+    out.push_u16_be(body.len.to_u16())
+    out.push_bytes(body)
+}
+
+/// Appends SETUP, which starts the control stream.
+pub fn put_setup(mut out: std.bytes.Bytes, authority: str, path: str) {
+    let body = std.bytes.Bytes.new()
+    let last: u64 = 0
+    if path.len() > 0 { put_blob(mut body, mut last, PATH, path) }
+    put_blob(mut body, mut last, AUTHORITY, authority)
+    put_message(mut out, SETUP, body)
+}
+
+pub fn put_subscribe(mut out: std.bytes.Bytes, id: u64, namespace_: [str], name: str, start: Start) {
+    let body = std.bytes.Bytes.new()
+    put_vi64(mut body, id)
+    put_namespace(mut body, namespace_)
+    put_bytes(mut body, name)
+    match start {
+        .NextGroup => {
+            put_vi64(mut body, 1)
+            put_vi64(mut body, LOCATION_FILTER)
+            // Relative to the group after the newest one, going back by none.
+            body.push_bytes([1, 0])
+        }
+        .Current => {
+            // What comes next, plus what the newest group already holds: each object once.
+            put_vi64(mut body, 2)
+            put_vi64(mut body, LOCATION_FILTER)
+            body.push_byte(5)
+            put_vi64(mut body, FILL_PARAMETERS - LOCATION_FILTER)
+            put_bytes(mut body, [LOCATION_FILTER.to_u8(), 1, 1])
+        }
+    }
+    put_message(mut out, SUBSCRIBE, body)
+}
+
+/// Appends the answer to a request that we turn down.
+pub fn put_refusal(mut out: std.bytes.Bytes, code: u64, reason: str) {
+    let body = std.bytes.Bytes.new()
+    put_vi64(mut body, code)
+    put_vi64(mut body, 0)
+    put_bytes(mut body, reason)
+    put_message(mut out, REQUEST_ERROR, body)
+}
+
+// Reading.
+
+priv fn need<T>(move v: Option<T>) -> T fails { Violation } {
+    let Some(x) = move v else { fail broken("a message is shorter than its fields") }
+    x
+}
+
+priv fn take_text(mut r: std.bytes.Reader, most: u64) -> str fails { Violation } {
+    let n = need(take_vi64(mut r))?
+    if n > most { fail broken("a text is too long") }
+    std.text.from_utf8_lossy(need(r.take(n))?)
+}
+
+/// The parameters that replies to a subscription may carry. Each has its own form, so one that we
+/// do not know cannot be skipped.
+priv fn take_parameters(mut r: std.bytes.Reader, notify: bool) -> Option<Location> fails { Violation } {
+    let count = need(take_vi64(mut r))?
+    let largest: Option<Location> = .None
+    let kind: u64 = 0
+    for i in 0..count {
+        let delta = need(take_vi64(mut r))?
+        if i > 0 && delta == 0 { fail broken("a repeated parameter") }
+        if delta > u64.MAX - kind { fail broken("a parameter's type is too large") }
+        kind += delta
+        if kind == LARGEST_OBJECT {
+            largest = .Some(Location { group: need(take_vi64(mut r))?, object: need(take_vi64(mut r))? })
+        } else if kind == EXPIRES && !notify {
+            let _ = need(take_vi64(mut r))?
+        } else if kind == FORWARD && notify {
+            if need(r.u8())? > 1 { fail broken("a bad FORWARD value") }
+        } else if kind == LOCATION_FILTER && notify {
+            let form = need(take_vi64(mut r))?
+            if form > 5 { fail broken("an unknown location filter") }
+            for _ in 0..if form == 5 { 0 } else { form } { let _ = need(take_vi64(mut r))? }
+        } else {
+            fail broken("parameter $kind does not belong here")
+        }
+    }
+    largest
+}
+
+/// Reads one message. None, leaving `r` alone, while it is not all there.
+pub fn Message.take(mut r: std.bytes.Reader) -> Option<Message> fails { Violation } {
+    let peek = r
+    let Some(kind) = take_vi64(mut peek) else { return .None }
+    let Some(len) = peek.u16_be() else { return .None }
+    let Some(body) = peek.take(len.to_u64()) else { return .None }
+    let m = read_body(kind, body)?
+    let _ = r.skip(peek.pos() - r.pos())
+    .Some(m)
+}
+
+priv fn read_body(kind: u64, body: [u8]) -> Message fails { Violation } {
+    let r = std.bytes.Reader.new(body)
+    let m: Message = match kind {
+        0x2f00 => {
+            let _ = take_pairs(body)?
+            return .Setup
+        }
+        0x4 => {
+            let alias = need(take_vi64(mut r))?
+            let largest = take_parameters(mut r, false)?
+            let properties = take_properties(need(r.take(r.remaining()))?)?
+            .SubscribeOk { alias, largest, properties }
+        }
+        0x5 => {
+            let code = need(take_vi64(mut r))?
+            let retry = need(take_vi64(mut r))?
+            let reason = take_text(mut r, MAX_REASON)?
+            // Where else to ask, which we do not follow.
+            if code == REDIRECT { let _ = r.take(r.remaining()) }
+            .RequestError { code, retry, reason }
+        }
+        0xb => .PublishDone { code: need(take_vi64(mut r))?, streams: need(take_vi64(mut r))?, reason: take_text(mut r, MAX_REASON)? }
+        0x22 => {
+            let _ = take_parameters(mut r, true)?
+            .StateNotify
+        }
+        0x10 => .Goaway { uri: take_text(mut r, MAX_URI)?, timeout: need(take_vi64(mut r))? }
+        0x3 | 0x6 | 0xd | 0x16 | 0x1d | 0x50 | 0x51 => {
+            let id = need(take_vi64(mut r))?
+            return .Request { kind, id }
+        }
+        _ => fail broken("message type $kind does not belong here")
+    }
+    if r.remaining() > 0 { fail broken("a message is longer than its fields") }
+    m
+}

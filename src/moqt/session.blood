@@ -1,0 +1,381 @@
+/// One subscriber's session (draft 22 section 6). It does no I/O: it takes what arrives on each
+/// stream, and gives back what to do and what happened. Streams go by their QUIC numbers.
+namespace bloodymoq.moqt
+
+/// What the transport should do.
+@derive(Eq, Show)
+pub enum Command {
+    /// Open a stream, send these bytes, and tell `opened` its number.
+    Open { request: Option<u64>, both_ways: bool, bytes: Vec<u8> }
+    Send { id: u64, bytes: Vec<u8>, last: bool }
+    /// We want no more of this stream.
+    Stop { id: u64 }
+    /// The server broke a rule.
+    Close { code: u64, why: str }
+}
+
+/// What happened. Tracks go by the number that `subscribe` gave.
+@derive(Eq, Show)
+pub enum Event {
+    /// The server has answered.
+    Ready
+    /// The server agreed. `largest` is the newest object it has, if there is any, and the properties
+    /// are the track's.
+    Subscribed { track: u64, largest: Option<Location>, properties: Vec<Pair> }
+    Refused { track: u64, code: u64, reason: str }
+    Object { track: u64, object: Object }
+    /// There will be no new objects, though some may still be on their way.
+    Done { track: u64, code: u64, reason: str }
+    /// The server will close soon, and suggests another place unless `uri` is empty.
+    Leaving { uri: str }
+}
+
+/// How long objects may wait for the reply that says which track they belong to, and how many
+/// bytes of them.
+priv const MAX_WAIT: u64 = 2_000_000_000
+priv const MAX_WAITING: u64 = 1 << 20
+/// The most we hold of objects that are not complete.
+priv const MAX_HELD: u64 = 32 << 20
+priv const INVALID_REQUEST_ID: u64 = 0x4
+
+@derive(Copy, Eq)
+priv enum Phase { Asked, Live, Over }
+
+priv struct Track { id: u64, stream: Option<u64>, alias: Option<u64>, phase: Phase, leaving: bool }
+
+@derive(Copy, Eq)
+priv enum Kind {
+    /// Too little came to know.
+    New
+    Control
+    /// Answers to one of our requests.
+    Reply
+    Data
+    /// A request of the server's that we have refused.
+    Refused
+}
+
+priv struct Arriving {
+    id: u64
+    kind: Kind
+    buffer: std.bytes.Bytes
+    objects: Option<Objects>
+    /// When it came.
+    since: u64
+    /// Nothing more will come.
+    ended: bool
+}
+
+pub struct Session {
+    priv commands: std.VecDeque<Command>
+    priv events: std.VecDeque<Event>
+    priv tracks: Vec<Track>
+    priv arriving: Vec<Arriving>
+    priv next_request: u64
+    /// Our control stream.
+    priv ours: Option<u64>
+    /// The server sent SETUP.
+    priv ready: bool
+    priv leaving: bool
+    priv failure: Option<Violation>
+}
+
+/// `authority` and `path` are the parts of the server's URL. The path may be empty.
+pub fn Session.new(authority: str, path: str) -> Session {
+    let s = Session {
+        commands: std.VecDeque.new<Command>(),
+        events: std.VecDeque.new<Event>(),
+        tracks: [], arriving: [], next_request: 0, ours: .None, ready: false, leaving: false, failure: .None,
+    }
+    let bytes = std.bytes.Bytes.new()
+    put_setup(mut bytes, authority, path)
+    s.commands.push_back(Command.Open { request: .None, both_ways: false, bytes: bytes.into_vec() })
+    s
+}
+
+pub fn Session.next_command(mut s: Session) -> Option<Command> { s.commands.pop_front() }
+pub fn Session.next_event(mut s: Session) -> Option<Event> { s.events.pop_front() }
+/// Why the session had to end, if it did.
+pub fn Session.failure(s: Session) -> Option<Violation> { s.failure.clone() }
+/// How many of the server's streams are not over, the control stream and replies included.
+pub fn Session.streams(s: Session) -> u64 { s.arriving.len() }
+
+/// Asks for a track, and returns the number it goes by.
+pub fn Session.subscribe(mut s: Session, namespace_: [str], name: str, start: Start) -> u64 {
+    let id = s.next_request
+    s.next_request += 2
+    let bytes = std.bytes.Bytes.new()
+    put_subscribe(mut bytes, id, namespace_, name, start)
+    s.tracks.push(Track { id, stream: .None, alias: .None, phase: .Asked, leaving: false })
+    s.commands.push_back(Command.Open { request: .Some(id), both_ways: true, bytes: bytes.into_vec() })
+    id
+}
+
+/// Says which stream the transport opened for a request, or for the control stream.
+pub fn Session.opened(mut s: Session, request: Option<u64>, id: u64) {
+    let Some(r) = request else {
+        s.ours = .Some(id)
+        return
+    }
+    for t in mut s.tracks { if t.id == r { t.stream = .Some(id) } }
+}
+
+priv fn fail_with(mut s: Session, v: Violation) {
+    s.failure = .Some(v.clone())
+    s.arriving.clear()
+    s.commands.push_back(Command.Close { code: v.code, why: v.why.clone() })
+}
+
+priv fn find_stream(s: Session, id: u64) -> Option<u64> {
+    for i in 0..s.arriving.len() { if s.arriving[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn forget(mut s: Session, id: u64) {
+    let all = std.mem.take(mut s.arriving)
+    for a in move all { if a.id != id { s.arriving.push(move a) } }
+}
+
+priv fn give_up(mut s: Session, id: u64) {
+    forget(mut s, id)
+    s.commands.push_back(Command.Stop { id })
+}
+
+/// Takes the next bytes of a stream that the server sends on. `last` if they end it.
+pub fn Session.arrive(mut s: Session, id: u64, bytes: [u8], last: bool, now: u64) {
+    if s.failure is .Some(_) { return }
+    if find_stream(s, id) is .None {
+        // A stream that we gave up on, or that had nothing on it.
+        if bytes.len == 0 && track_on(s, id) is .None { return }
+        let kind: Kind = if track_on(s, id) is .Some(_) { .Reply } else { .New }
+        s.arriving.push(Arriving { id, kind, buffer: std.bytes.Bytes.new(), objects: .None, since: now, ended: false })
+    }
+    let Some(i) = find_stream(s, id) else { return }
+    s.arriving[i].buffer.push_bytes(bytes)
+    s.arriving[i].ended = last
+    try {
+        digest(mut s, id)?
+        check_held(mut s, id)?
+    } catch { v => fail_with(mut s, v) }
+}
+
+/// The server gave up on sending on a stream.
+pub fn Session.reset(mut s: Session, id: u64, code: u64) {
+    if s.failure is .Some(_) { return }
+    if find_stream(s, id) is .Some(i) && s.arriving[i].kind == .Control {
+        fail_with(mut s, broken("the server reset its control stream"))
+        return
+    }
+    forget(mut s, id)
+    if track_on(s, id) is .Some(t) { finish(mut s, t, code, "the server cancelled it") }
+}
+
+/// The server wants no more on one of our streams.
+pub fn Session.stopped(mut s: Session, id: u64) {
+    if s.failure is .None && s.ours == .Some(id) { fail_with(mut s, broken("the server refused our control stream")) }
+}
+
+/// When to call `tick`.
+pub fn Session.deadline(s: Session) -> Option<u64> {
+    let first: Option<u64> = .None
+    for a in s.arriving {
+        if a.kind != .Data || owner_of(s, a) is .Some(_) { continue }
+        let t = a.since + MAX_WAIT
+        if first is .Some(f) && f <= t { continue }
+        first = .Some(t)
+    }
+    first
+}
+
+/// Gives up on objects that no track has claimed for too long.
+pub fn Session.tick(mut s: Session, now: u64) {
+    let late: Vec<u64> = []
+    for a in s.arriving { if a.kind == .Data && owner_of(s, a) is .None && now >= a.since + MAX_WAIT { late.push(a.id) } }
+    for id in late { give_up(mut s, id) }
+}
+
+/// The track whose request is on this stream.
+priv fn track_on(s: Session, id: u64) -> Option<u64> {
+    for i in 0..s.tracks.len() { if s.tracks[i].stream == .Some(id) { return .Some(i) } }
+    .None
+}
+
+/// The number of the track that a data stream belongs to, once that is known.
+priv fn owner_of(s: Session, a: Arriving) -> Option<u64> {
+    let Some(o) = a.objects else { return .None }
+    for t in s.tracks { if if o.fill { t.id == o.owner } else { t.alias == .Some(o.owner) } { return .Some(t.id) } }
+    .None
+}
+
+priv fn check_held(mut s: Session, id: u64) fails { Violation } {
+    let held: u64 = 0
+    let waiting: u64 = 0
+    for a in s.arriving {
+        held += a.buffer.len()
+        if a.kind == .Data && owner_of(s, a) is .None { waiting += a.buffer.len() }
+    }
+    if held > MAX_HELD { fail Violation { code: INTERNAL_ERROR, why: "too much of objects that are not complete" } }
+    if waiting > MAX_WAITING { give_up(mut s, id) }
+}
+
+priv fn finish(mut s: Session, t: u64, code: u64, reason: str) {
+    let was = s.tracks[t].phase
+    s.tracks[t].phase = .Over
+    let track = s.tracks[t].id
+    match was {
+        .Asked => s.events.push_back(Event.Refused { track, code, reason: reason.clone() })
+        .Live => s.events.push_back(Event.Done { track, code, reason: reason.clone() })
+        .Over => {}
+    }
+}
+
+/// Reads all that a stream has so far.
+priv fn digest(mut s: Session, id: u64) fails { Violation } {
+    let Some(i) = find_stream(s, id) else { return }
+    if s.arriving[i].kind == .New { recognise(mut s, i)? }
+    let Some(i) = find_stream(s, id) else { return }
+    match s.arriving[i].kind {
+        .New => if s.arriving[i].ended { forget(mut s, id) }
+        .Refused => {
+            s.arriving[i].buffer.clear()
+            if s.arriving[i].ended { forget(mut s, id) }
+        }
+        .Data => read_objects(mut s, i)?
+        .Control | .Reply => read_messages(mut s, i)?
+    }
+}
+
+/// Works out what a stream is from how it starts.
+priv fn recognise(mut s: Session, i: u64) fails { Violation } {
+    let id = s.arriving[i].id
+    let buffer = std.mem.take(mut s.arriving[i].buffer)
+    let r = std.bytes.Reader.new(buffer)
+    if !bloodyquic.is_one_way(id) {
+        let asked = Message.take(mut r)?
+        if asked is .Some(.Request { id: number, .. }) {
+            if number & 1 == 0 { fail Violation { code: INVALID_REQUEST_ID, why: "a request with one of our numbers" } }
+            let bytes = std.bytes.Bytes.new()
+            put_refusal(mut bytes, NOT_SUPPORTED, "this is only a player")
+            s.commands.push_back(Command.Send { id, bytes: bytes.into_vec(), last: true })
+            s.arriving[i].kind = .Refused
+        } else if asked is .Some(_) { fail broken("a request stream that starts with something else") }
+        s.arriving[i].buffer = move buffer
+        return
+    }
+    let Some(kind) = take_vi64(mut r) else {
+        s.arriving[i].buffer = move buffer
+        return
+    }
+    if kind == PADDING {
+        give_up(mut s, id)
+        return
+    }
+    if kind == SETUP {
+        for a in s.arriving { if a.kind == .Control { fail broken("a second control stream") } }
+        // SETUP is a message too, so leave it there.
+        s.arriving[i].kind = .Control
+    } else if carries_objects(kind) {
+        let begun = Objects.begin(mut r, kind)?
+        if begun is .Some(_) {
+            let used = r.pos()
+            buffer.consume(used)
+            s.arriving[i].kind = .Data
+            s.arriving[i].objects = move begun
+        }
+    } else {
+        fail broken("an unknown stream type")
+    }
+    s.arriving[i].buffer = move buffer
+}
+
+priv fn read_messages(mut s: Session, i: u64) fails { Violation } {
+    let id = s.arriving[i].id
+    let control = s.arriving[i].kind == .Control
+    let ended = s.arriving[i].ended
+    let buffer = std.mem.take(mut s.arriving[i].buffer)
+    let used: u64 = 0
+    while true {
+        let r = std.bytes.Reader.new(buffer.view_range(used, buffer.len()))
+        let Some(m) = Message.take(mut r)? else { break }
+        used += r.pos()
+        if control { on_control(mut s, move m)? } else if track_on(s, id) is .Some(t) { on_reply(mut s, t, move m)? }
+    }
+    buffer.consume(used)
+    let rest = buffer.len()
+    if find_stream(s, id) is .Some(i) { s.arriving[i].buffer = move buffer }
+    if !ended { return }
+    if control { fail broken("the server ended its control stream") }
+    if rest > 0 { fail broken("a stream that ends inside a message") }
+    forget(mut s, id)
+    if track_on(s, id) is .Some(t) { finish(mut s, t, 0, "the server ended it without a reason") }
+}
+
+priv fn on_control(mut s: Session, move m: Message) fails { Violation } {
+    match m {
+        .Setup if !s.ready => {
+            s.ready = true
+            s.events.push_back(.Ready)
+        }
+        .Goaway { uri, .. } if s.ready && !s.leaving => {
+            s.leaving = true
+            s.events.push_back(Event.Leaving { uri: uri.clone() })
+        }
+        _ => fail broken("a message that does not belong on the control stream")
+    }
+}
+
+priv fn on_reply(mut s: Session, t: u64, move m: Message) fails { Violation } {
+    let track = s.tracks[t].id
+    let phase = s.tracks[t].phase
+    match m {
+        .SubscribeOk { alias, largest, properties } if phase == .Asked => {
+            for other in s.tracks {
+                if other.alias == .Some(alias) { fail Violation { code: DUPLICATE_TRACK_ALIAS, why: "two tracks with one alias" } }
+            }
+            s.tracks[t].alias = .Some(alias)
+            s.tracks[t].phase = .Live
+            s.events.push_back(Event.Subscribed { track, largest, properties: properties.clone() })
+            // Some of its objects may have come first.
+            let waiting: Vec<u64> = []
+            for a in s.arriving { if a.kind == .Data { waiting.push(a.id) } }
+            for id in waiting { digest(mut s, id)? }
+        }
+        .RequestError { code, reason, .. } if phase == .Asked => finish(mut s, t, code, reason)
+        .PublishDone { code, reason, .. } if phase == .Live => {
+            finish(mut s, t, code, reason)
+            if s.tracks[t].stream is .Some(id) { s.commands.push_back(Command.Send { id, bytes: [], last: true }) }
+        }
+        .StateNotify if phase == .Live => {}
+        .Goaway { uri, .. } if !s.tracks[t].leaving => {
+            s.tracks[t].leaving = true
+            s.events.push_back(Event.Leaving { uri: uri.clone() })
+        }
+        _ => fail broken("a message that does not belong in this reply")
+    }
+}
+
+priv fn read_objects(mut s: Session, i: u64) fails { Violation } {
+    let Some(track) = owner_of(s, s.arriving[i]) else {
+        // A fill names its request, so nobody will claim this one later.
+        if s.arriving[i].objects is .Some(o) && o.fill { give_up(mut s, s.arriving[i].id) }
+        return
+    }
+    let buffer = std.mem.take(mut s.arriving[i].buffer)
+    let held = std.mem.take(mut s.arriving[i].objects)
+    let Some(o) = move held else { return }
+    let used: u64 = 0
+    while true {
+        let r = std.bytes.Reader.new(buffer.view_range(used, buffer.len()))
+        let next = o.next(mut r)?
+        used += r.pos()
+        let Some(object) = move next else { break }
+        s.events.push_back(Event.Object { track, object })
+    }
+    buffer.consume(used)
+    let rest = buffer.len()
+    s.arriving[i].buffer = move buffer
+    s.arriving[i].objects = .Some(move o)
+    if !s.arriving[i].ended { return }
+    if rest > 0 { fail broken("a stream that ends inside an object") }
+    forget(mut s, s.arriving[i].id)
+}

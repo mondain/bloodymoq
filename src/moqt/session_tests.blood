@@ -1,0 +1,238 @@
+namespace bloodymoq.moqt
+
+const MS: u64 = 1_000_000
+/// The server's control stream, its later data streams, and its first request stream.
+const CONTROL: u64 = 3
+const DATA: u64 = 7
+const ASK: u64 = 1
+
+fn commands(mut s: Session) -> Vec<Command> {
+    let out: Vec<Command> = []
+    while s.next_command() is .Some(c) { out.push(move c) }
+    out
+}
+
+fn events(mut s: Session) -> Vec<Event> {
+    let out: Vec<Event> = []
+    while s.next_event() is .Some(e) { out.push(move e) }
+    out
+}
+
+/// A session past SETUP with `live/cam catalog` asked for on stream 0.
+fn asked() -> Session {
+    let s = Session.new("h:1", "")
+    let id = s.subscribe(["live", "cam"], "catalog", .Current)
+    assert id == 0
+    s.opened(.None, 2)
+    s.opened(.Some(0), 0)
+    s.arrive(CONTROL, hex("af00 0000"), false, 0)
+    let _ = commands(mut s)
+    assert events(mut s) == [Event.Ready]
+    s
+}
+
+/// The same once the server has agreed, calling the track 7.
+fn agreed() -> Session {
+    let s = asked()
+    s.arrive(0, hex("04 0005 07 01 09 04 01"), false, 0)
+    assert events(mut s) == [Event.Subscribed { track: 0, largest: .Some(Location { group: 4, object: 1 }), properties: [] }]
+    s
+}
+
+fn refused(mut s: Session, code: u64) -> bool {
+    let list = commands(mut s)
+    for c in list { if c is .Close { code: c, .. } { return c == code && s.failure() is .Some(_) } }
+    false
+}
+
+test "a session opens its control stream first, then one stream for each request" {
+    let s = Session.new("h:1", "/a")
+    let _ = s.subscribe(["live"], "catalog", .Current)
+    assert s.subscribe(["live"], "v", .NextGroup) == 2
+    let list = commands(mut s)
+    assert list.len() == 3
+    assert list[0] is .Open { request, both_ways, bytes } && request is .None && !both_ways && bytes[0..2] == [0xaf, 0x00]
+    assert list[1] is .Open { request, both_ways, bytes } && request == .Some(0) && both_ways && bytes[0] == 3
+    assert list[2] is .Open { request, .. } && request == .Some(2)
+}
+
+test "objects reach the track their alias names" {
+    let s = agreed()
+    s.arrive(DATA, hex("30 07 05  00 02 aabb"), false, 0)
+    s.arrive(DATA, hex("00 01 cc"), true, 0)
+    let list = events(mut s)
+    assert list == [Event.Object { track: 0, object: plain(5, 0, 0, [0xaa, 0xbb]) }, Event.Object { track: 0, object: plain(5, 0, 1, [0xcc]) }]
+    assert commands(mut s).len() == 0
+}
+
+test "a fill is known by its request, even before the reply" {
+    let s = asked()
+    s.arrive(DATA, hex("05 00  1c 04 00 08 01 aa"), true, 0)
+    assert events(mut s) == [Event.Object { track: 0, object: plain(4, 0, 0, [0xaa]) }]
+}
+
+test "objects that come before the reply wait for it, in pieces and past their end" {
+    let s = asked()
+    s.arrive(DATA, hex("30"), false, 0)
+    s.arrive(DATA, hex("07 05  00 01"), false, 0)
+    s.arrive(DATA, hex("aa"), true, 0)
+    assert events(mut s).len() == 0
+    s.arrive(0, hex("04 0002 07 00"), false, 0)
+    assert events(mut s) == [Event.Subscribed { track: 0, largest: .None, properties: [] }, Event.Object { track: 0, object: plain(5, 0, 0, [0xaa]) }]
+}
+
+test "objects nobody claims are given up after two seconds" {
+    let s = asked()
+    assert s.deadline() is .None
+    s.arrive(DATA, hex("30 09 05 00 01 aa"), false, 5 * MS)
+    assert s.deadline() == .Some(2005 * MS)
+    s.tick(2004 * MS)
+    assert commands(mut s).len() == 0
+    s.tick(2005 * MS)
+    assert commands(mut s) == [Command.Stop { id: DATA }] && s.deadline() is .None
+}
+
+test "no more than a mebibyte waits for a claim" {
+    let s = asked()
+    let piece = std.Vec.filled<u8>(1 << 19, 0)
+    s.arrive(DATA, hex("30 09 05 00 f0 7fffffff"), false, 0)
+    s.arrive(DATA, piece, false, 0)
+    assert commands(mut s).len() == 0
+    s.arrive(DATA, piece, false, 0)
+    assert commands(mut s) == [Command.Stop { id: DATA }] && s.failure() is .None
+}
+
+test "an object too large to hold ends the session" {
+    let s = agreed()
+    let piece = std.Vec.filled<u8>(1 << 20, 0)
+    s.arrive(DATA, hex("30 07 05 00 f0 7fffffff"), false, 0)
+    for _ in 0..33u64 { s.arrive(DATA, piece, false, 0) }
+    assert refused(mut s, INTERNAL_ERROR)
+}
+
+test "a stream that is reset leaves nothing behind" {
+    let s = agreed()
+    s.arrive(DATA, hex("30 07 05 00 02 aa"), false, 0)
+    s.reset(DATA, 1)
+    assert events(mut s).len() == 0 && commands(mut s).len() == 0 && s.streams() == 2
+}
+
+test "a refusal, an end and a cancelled request each say so once" {
+    let s = asked()
+    s.arrive(0, hex("05 0005 10 00 026e6f"), true, 0)
+    assert events(mut s) == [Event.Refused { track: 0, code: 16, reason: "no" }]
+
+    let s = agreed()
+    s.arrive(0, hex("0b 0003 02 05 00"), true, 0)
+    assert events(mut s) == [Event.Done { track: 0, code: 2, reason: "" }]
+    assert commands(mut s) == [Command.Send { id: 0, bytes: [], last: true }]
+
+    let s = agreed()
+    s.reset(0, 9)
+    assert events(mut s) == [Event.Done { track: 0, code: 9, reason: "the server cancelled it" }]
+
+    let s = asked()
+    s.arrive(0, [], true, 0)
+    let list = events(mut s)
+    assert list.len() == 1 && list[0] is .Refused { .. }
+}
+
+test "objects still come after the end was announced" {
+    let s = agreed()
+    s.arrive(0, hex("0b 0003 02 05 00"), true, 0)
+    let _ = events(mut s)
+    s.arrive(DATA, hex("30 07 05 00 01 aa"), true, 0)
+    assert events(mut s).len() == 1
+}
+
+test "padding is turned away" {
+    let s = agreed()
+    s.arrive(DATA, hex("f0132b3e28 0000"), false, 0)
+    assert commands(mut s) == [Command.Stop { id: DATA }]
+    s.arrive(DATA, [], false, 0)
+    assert s.streams() == 2
+}
+
+test "the server's own requests are politely refused" {
+    let s = asked()
+    s.arrive(ASK, hex("06 0006 01 01 0161 00 00"), false, 0)
+    let list = commands(mut s)
+    assert list.len() == 1 && list[0] is .Send { id, bytes, last } && id == ASK && last && bytes[0] == 5
+    s.arrive(ASK, [], true, 0)
+    assert s.failure() is .None && s.streams() == 1
+}
+
+test "GOAWAY is passed on, and may come only once" {
+    let s = agreed()
+    s.arrive(CONTROL, hex("10 0002 00 00"), false, 0)
+    assert events(mut s) == [Event.Leaving { uri: "" }]
+    s.arrive(CONTROL, hex("10 0002 00 00"), false, 0)
+    assert refused(mut s, PROTOCOL_VIOLATION)
+}
+
+test "news about a subscription is not an error" {
+    let s = agreed()
+    s.arrive(0, hex("22 0004 01 090401"), false, 0)
+    assert s.failure() is .None && events(mut s).len() == 0
+}
+
+test "servers that break the rules are left" {
+    for (id, text, last) in [
+        (CONTROL, "", true),                       // the control stream may not end
+        (CONTROL, "af00 0000", false),             // a second SETUP
+        (CONTROL, "04 0002 07 00", false),         // a reply outside its request
+        (DATA, "af00 0000", false),                // a second control stream
+        (DATA, "3f", false),                       // a reserved subgroup form, once its header is there
+        (DATA, "40", false),                       // an unknown stream type
+        (DATA, "30 07 05 00 02 aa", true),         // an end inside an object
+        (ASK, "04 0002 07 00", false),             // a stream that starts with a reply
+        (ASK, "06 0006 02 01 0161 00 00", false),  // a request with one of our numbers
+        (0, "04 0002 08 00", false),               // a second reply
+        (0, "06 0006 01 01 0161 00 00", false),    // a request inside a request
+    ] {
+        let s = agreed()
+        let more = if text == "3f" { "3f 07 05" } else { text }
+        s.arrive(id, hex(more), last, 0)
+        assert s.failure() is .Some(_)
+        let list = commands(mut s)
+        assert list.len() == 1 && list[0] is .Close { .. }
+        s.arrive(DATA, hex("30 07 05 00 01 aa"), true, 0)
+        assert events(mut s).len() == 0
+    }
+}
+
+test "the control streams may not be reset or refused" {
+    let s = agreed()
+    s.reset(CONTROL, 0)
+    assert refused(mut s, PROTOCOL_VIOLATION)
+    let s = agreed()
+    s.stopped(2)
+    assert refused(mut s, PROTOCOL_VIOLATION)
+    let s = agreed()
+    s.stopped(0)
+    assert s.failure() is .None
+}
+
+test "two tracks may not share an alias" {
+    let s = agreed()
+    let id = s.subscribe(["live", "cam"], "v", .NextGroup)
+    s.opened(.Some(id), 4)
+    s.arrive(4, hex("04 0002 07 00"), false, 0)
+    assert refused(mut s, DUPLICATE_TRACK_ALIAS)
+}
+
+test "random bytes never trap" {
+    let r = std.rand.seeded(5)
+    for round in 0..3000u64 {
+        let s = agreed()
+        for _ in 0..4u64 {
+            let bytes: Vec<u8> = []
+            if r.below(2) == 0 { bytes.push([0x30u8, 0x05, 0x04, 0x31, 0x10, 0xaf][r.below(6)]) }
+            for _ in 0..r.below(40) { bytes.push((r.next() & if round % 2 == 0 { 0xff } else { 0x0f }).to_u8()) }
+            let id = [0u64, ASK, CONTROL, DATA, 11][r.below(5)]
+            s.arrive(id, bytes, r.below(4) == 0, 0)
+            if r.below(8) == 0 { s.reset(id, 0) }
+            s.tick(r.below(4000) * MS)
+        }
+    }
+}

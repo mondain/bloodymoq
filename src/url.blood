@@ -1,0 +1,48 @@
+/// Addresses of MOQT servers: `moqt://host[:port][/path][?query]`.
+namespace bloodymoq
+
+@derive(Eq, Show)
+pub struct Url {
+    pub host: str
+    pub port: u16
+    /// The host and port as written, which the server is told.
+    pub authority: str
+    /// The path and query as written, or nothing.
+    pub path: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum UrlError { Scheme, Host, Port }
+
+priv const SCHEME: str = "moqt://"
+priv const DEFAULT_PORT: u16 = 443
+
+pub fn Url.parse(text: str) -> Url fails { UrlError } {
+    let n = SCHEME.len()
+    if text.len() < n || !std.text.eq_ignore_ascii_case(text[..n], SCHEME) { fail .Scheme }
+    let whole: view str = text[n..]
+    // The fragment is for us and not for the server.
+    let rest: view str = whole[..whole.find("#") ?? whole.len()]
+    let end = std.num.min<u64>(rest.find("/") ?? rest.len(), rest.find("?") ?? rest.len())
+    let authority: str = rest[..end].clone()
+    let path: str = rest[end..].clone()
+    let (host, port) = split_authority(authority)?
+    Url { host, port, authority, path }
+}
+
+priv fn split_authority(text: str) -> (str, u16) fails { UrlError } {
+    let (from, to, after): (u64, u64, u64) = if text.starts_with("[") {
+        let close = text.find("]") ?? 1
+        (1, close, close + 1)
+    } else {
+        let colon = text.find(":") ?? text.len()
+        (0, colon, colon)
+    }
+    if to <= from { fail .Host }
+    let host = text[from..to].clone()
+    if after >= text.len() { return (host, DEFAULT_PORT) }
+    if text.byte(after) != ':' { fail .Port }
+    let port = std.num.parse_u16(text[after + 1..]) ?? 0
+    if port == 0 { fail .Port }
+    (host, port)
+}

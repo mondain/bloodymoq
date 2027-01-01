@@ -1,0 +1,24 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "bloodyquic"
+      url: "file:///media/mondain/terrorbyte/workspace/github/bloodyquic"
+      version: "0.1.1"
+      ref: "refs/tags/v0.1.1"
+      commit: "834fac1437c75b73631208dd374804aa6adcf670"
+      hash: "blake3:eec7aa3144374971416d1941ed2d2520e33b3f27c3070e7fc0a2891221e5d892"
+      deps: ["tls"]
+      caps: [.Clock, .Fs, .Net]
+    }
+    LockedDep {
+      name: "tls"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:c13f4fcedee3fb697a130c0b7a02a5f3550895fb3d218006c265e3d5d39fece2"
+      path: "pkg/tls"
+      caps: [.Fs]
+    }
+  ]
+}

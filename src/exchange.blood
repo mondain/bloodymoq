@@ -1,0 +1,62 @@
+/// Joins a MOQT session to the QUIC connection under it.
+namespace bloodymoq
+
+pub struct Exchange {
+    pub quic: bloodyquic.Connection
+    pub session: bloodymoq.moqt.Session
+    /// A stream to open once the server allows it. Later commands wait behind it.
+    priv stuck: Option<bloodymoq.moqt.Command>
+    /// Why the connection ended, once it has.
+    pub ended: Option<bloodyquic.Ending>
+}
+
+/// The name of draft 22 in the handshake.
+pub const ALPN: str = "moqt-22"
+
+pub fn Exchange.new(move quic: bloodyquic.Connection, move session: bloodymoq.moqt.Session) -> Exchange {
+    Exchange { quic, session, stuck: .None, ended: .None }
+}
+
+/// Passes on what arrived, and then what the session wants done.
+pub fn Exchange.pass(mut e: Exchange, now: u64) {
+    while e.quic.next_event() is .Some(event) {
+        match event {
+            .Readable { id } => {
+                let bytes = std.bytes.Bytes.new()
+                let r = e.quic.read(id, u64.MAX, mut bytes)
+                e.session.arrive(id, bytes, r.finished, now)
+            }
+            .Reset { id, code } => e.session.reset(id, code)
+            .Stopped { id, .. } => e.session.stopped(id)
+            .Closed { why } => e.ended = .Some(why.clone())
+            .Connected { .. } | .Opened { .. } | .Writable { .. } => {}
+        }
+    }
+    e.session.tick(now)
+    while e.next() is .Some(c) { if !e.obey(move c, now) { break } }
+}
+
+priv fn Exchange.next(mut e: Exchange) -> Option<bloodymoq.moqt.Command> {
+    let stuck = std.mem.take(mut e.stuck)
+    if stuck is .Some(_) { stuck } else { e.session.next_command() }
+}
+
+/// Carries out one command. False if it has to wait.
+priv fn Exchange.obey(mut e: Exchange, move c: bloodymoq.moqt.Command, now: u64) -> bool {
+    match c {
+        .Open { request, both_ways, bytes } => {
+            let opened = if both_ways { e.quic.open_bidi() } else { e.quic.open_uni() }
+            let Some(id) = opened else {
+                e.stuck = .Some(c.clone())
+                return false
+            }
+            // Messages are far smaller than what a stream takes at once.
+            let _ = e.quic.write(id, bytes, false)
+            e.session.opened(request, id)
+        }
+        .Send { id, bytes, last } => { let _ = e.quic.write(id, bytes, last) }
+        .Stop { id } => e.quic.stop_sending(id, 0)
+        .Close { code, why } => e.quic.close(code, why, now)
+    }
+    true
+}

@@ -1,0 +1,107 @@
+/// The catalog, which lists a broadcast's tracks (MSF draft 02 section 5). Fields that we have no
+/// use for are not read.
+namespace bloodymoq
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct CatalogTrack {
+    pub name: str
+    /// The fields of its namespace, with slashes between. Left out, it is the catalog's own.
+    @std.Json(rename: "namespace")
+    pub place: Option<str>
+    pub packaging: str
+    pub role: Option<str>
+    pub codec: Option<str>
+    pub width: Option<u64>
+    pub height: Option<u64>
+    pub framerate: Option<f64>
+    pub samplerate: Option<u64>
+    pub channel_config: Option<str>
+    pub bitrate: Option<u64>
+    pub render_group: Option<u64>
+    pub init_ref: Option<str>
+    pub encryption_scheme: Option<str>
+}
+
+/// What a decoder needs first, or where to find it.
+@derive(std.Json, Eq, Show)
+pub struct InitData {
+    pub id: str
+    /// `inline` for base64, or `track-property` or `object-property` for a property's number.
+    @std.Json(rename: "type")
+    pub kind: str
+    pub data: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Root {
+    version: str
+    tracks: Option<Vec<CatalogTrack>>
+    init_data_list: Option<Vec<InitData>>
+}
+
+@derive(Eq, Show)
+pub struct Catalog {
+    /// Where the catalog itself is.
+    priv home: Vec<str>
+    pub tracks: Vec<CatalogTrack>
+    pub init_data_list: Vec<InitData>
+}
+
+@derive(Eq, Show)
+pub struct CatalogError { pub why: str }
+
+/// The names of MSF 01 and 02, and what moqxr calls 01.
+priv const VERSIONS: [str; 3] = ["1", "draft-01", "draft-02"]
+
+/// Reads a complete catalog that was found in the namespace `home`.
+pub fn Catalog.read(payload: [u8], home: [str]) -> Catalog fails { CatalogError } {
+    let text = std.text.from_utf8_slice(payload) catch { _ => fail CatalogError { why: "it is not text" } }
+    let root = std.json.decode<Root>(text) catch { b => fail CatalogError { why: "it is not valid at byte ${b.at}: wanted ${b.expected}" } }
+    let known = false
+    for v in VERSIONS { if v == root.version { known = true } }
+    if !known { fail CatalogError { why: "its version is ${printable(root.version)}, which we do not know" } }
+    let Some(tracks) = root.tracks.clone() else { fail CatalogError { why: "it has no list of tracks" } }
+    let c = Catalog { home: home.to_vec(), tracks, init_data_list: root.init_data_list.clone() ?? [] }
+    for i in 0..c.tracks.len() {
+        if c.tracks[i].name == "" { fail CatalogError { why: "a track has no name" } }
+        if c.tracks[i].place is .Some(p) && bloodymoq.moqt.split_namespace(p) is .None { fail CatalogError { why: "a track's namespace is not valid" } }
+        for j in 0..i {
+            if c.tracks[i].name == c.tracks[j].name && c.namespace_of(c.tracks[i]) == c.namespace_of(c.tracks[j]) {
+                fail CatalogError { why: "two tracks are called ${printable(c.tracks[i].name)}" }
+            }
+        }
+    }
+    c
+}
+
+/// The namespace to ask for a track in.
+pub fn Catalog.namespace_of(c: Catalog, t: CatalogTrack) -> Vec<str> {
+    if t.place is .Some(p) && bloodymoq.moqt.split_namespace(p) is .Some(fields) { fields } else { c.home.clone() }
+}
+
+/// One line about a track, safe to print.
+pub fn CatalogTrack.describe(t: CatalogTrack) -> str {
+    let parts: Vec<str> = []
+    if t.role is .Some(r) { parts.push(r.clone()) }
+    if t.codec is .Some(c) { parts.push(c.clone()) }
+    if t.width is .Some(w) && t.height is .Some(h) { parts.push("${w}x$h") }
+    if t.framerate is .Some(f) { parts.push("${"$f".strip_suffix(".0") ?? "$f"} fps") }
+    if t.samplerate is .Some(r) { parts.push("$r Hz") }
+    if t.channel_config is .Some(c) { parts.push("$c channels") }
+    if t.bitrate is .Some(b) { parts.push("${b / 1000} kbit/s") }
+    parts.push(t.packaging.clone())
+    if t.encryption_scheme is .Some(_) { parts.push("encrypted") }
+    printable("${t.name}: ${std.text.join(parts, ", ")}")
+}
+
+/// Text from the network with its control characters replaced, so that it cannot move the cursor.
+pub fn printable(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let n: u32 = c
+        if n < 0x20 || n >= 0x7f && n < 0xa0 { std.text.push_char(mut out, std.text.Char(0x3f)) } else { std.text.push_char(mut out, c) }
+    }
+    out
+}

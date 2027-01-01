@@ -1,6 +1,6 @@
 # bloodymoq: a Media over QUIC player in Blood
 
-Status: approved 2026-12-31. Waiting for `bloodyquic` milestone 2.
+Status: approved 2026-12-31. Milestone 1 works, tested against the Red5 relay on that date: the program lists a broadcast's tracks and exits. Milestone 2 is next, after `bloodyquic` milestone 3.
 
 ## Intent
 
@@ -42,7 +42,7 @@ Publishing, other drafts, DRM, seeking and replay, LOCMAF, switching between qua
 
 ## Design
 
-Namespaces under `bloodymoq`. Everything above the last three rows is sans-I/O.
+`wire`, `message`, `data` and `session` are files of one namespace, `bloodymoq.moqt`. `exchange` joins a session to its `bloodyquic` connection. Everything above the last three rows is sans-I/O.
 
 | Part | Job |
 |---|---|
@@ -62,7 +62,7 @@ Namespaces under `bloodymoq`. Everything above the last three rows is sans-I/O.
 
 1. Connect with ALPN `moqt-22`. Open a unidirectional control stream and send SETUP with AUTHORITY, and PATH when the URL has one. The port defaults to 443, as the draft says.
 2. Accept the server's control stream. A missing or closed control stream is an error.
-3. SUBSCRIBE to the track `catalog` in the given namespace, on its own bidirectional stream: LOCATION_FILTER type 5 (Next Object) plus FILL_PARAMETERS whose filter is type 1 with StartGroup 1. That delivers the current catalog group at once, then updates. In draft 22 this takes the place of the Joining FETCH that MSF describes.
+3. SUBSCRIBE to the track `catalog` in the given namespace, on its own bidirectional stream: LOCATION_FILTER type 5 (Next Object) plus FILL_PARAMETERS whose filter is type 1 with StartGroup 1. That delivers the current catalog group at once, then updates. In draft 22 this takes the place of the Joining FETCH that MSF describes. The Red5 relay does not open a fill stream: it sends the catalog group it holds as an ordinary subgroup, and may send PUBLISH_DONE before it, so the player listens for 2 s more after PUBLISH_DONE.
 4. SUBSCRIBE to the chosen tracks with LOCATION_FILTER type 1, StartGroup 0: the next group. Video then always starts on a keyframe, at the cost of waiting up to one group.
 5. On quit, cancel the request streams and close the session with NO_ERROR.
 

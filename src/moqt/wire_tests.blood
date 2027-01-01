@@ -1,0 +1,89 @@
+namespace bloodymoq.moqt
+
+/// Spaces are only for reading.
+fn hex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text.replace(" ", "")) ?? [] }
+
+fn take(text: str) -> Option<u64> {
+    let bytes = hex(text)
+    let r = std.bytes.Reader.new(bytes)
+    let v = take_vi64(mut r)
+    if v is .None { assert r.pos() == 0 } else { assert r.remaining() == 0 }
+    v
+}
+
+fn written(v: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_vi64(mut out, v)
+    out.into_vec()
+}
+
+test "the draft's example integers" {
+    assert take("25") == .Some(37) && take("8025") == .Some(37)
+    assert take("bbbd") == .Some(15_293)
+    assert take("ed7f3e7d") == .Some(226_442_877)
+    assert take("faa1a0e403d8") == .Some(2_893_212_287_960)
+    assert take("fc8998abc66bc0") == .Some(151_288_809_941_952)
+    assert take("fefa318fa8e3ca11") == .Some(70_423_237_261_249_041)
+    assert take("ffffffffffffffffff") == .Some(18_446_744_073_709_551_615)
+}
+
+test "an integer that is cut short leaves the reader alone" {
+    for text in ["", "80", "ed7f3e", "ffffffffffffffff"] { assert take(text) is .None }
+}
+
+test "integers are written in their shortest form and read back" {
+    for (v, len) in [(0u64, 1u64), (127, 1), (128, 2), (16_383, 2), (16_384, 3), (2_097_151, 3), (2_097_152, 4), (268_435_455, 4),
+        (268_435_456, 5), (34_359_738_368, 6), (4_398_046_511_104, 7), (562_949_953_421_312, 8), (72_057_594_037_927_935, 8),
+        (72_057_594_037_927_936, 9), (18_446_744_073_709_551_615, 9)] {
+        let bytes = written(v)
+        assert bytes.len() == len
+        let r = std.bytes.Reader.new(bytes)
+        assert take_vi64(mut r) == .Some(v)
+    }
+}
+
+test "pairs carry a number when even and bytes when odd" {
+    // 0x02 = 5, then 0x0d (delta 11) = two bytes, then 0x10 (delta 3) = 300.
+    let list = take_pairs(hex("02050b02aabb03812c"))?
+    assert list.len() == 3
+    assert number(list, 2) == .Some(5) && number(list, 0x10) == .Some(300)
+    assert blob(list, 0x0d) is .Some(b) && b == [0xaa, 0xbb]
+    assert number(list, 4) is .None && blob(list, 2) is .None && number(list, 0x0d) is .None
+}
+
+test "pairs that are cut short or overflow are refused" {
+    for text in ["02", "0b02aa", "0b", "0280"] { assert (try take_pairs(hex(text))) is .Err(v) && v.code == KEY_VALUE_FORMATTING_ERROR }
+    assert (try take_pairs(hex("fffffffffffffffffe000200"))) is .Err(v) && v.code == PROTOCOL_VIOLATION
+}
+
+test "properties inside the immutable block count, but not a block in a block" {
+    // 0x0b holds 0x10 = 7.
+    let list = take_properties(hex("0b021007"))?
+    assert number(list, 0x10) == .Some(7)
+    assert (try take_properties(hex("0b040b021007"))) is .Err(_)
+}
+
+test "pairs are written in order as differences" {
+    let out = std.bytes.Bytes.new()
+    let last: u64 = 0
+    put_blob(mut out, mut last, 1, b"/a")
+    put_blob(mut out, mut last, 5, b"h")
+    assert out.view_of() == hex("01022f61040168")
+}
+
+test "a namespace is a count and its fields" {
+    let out = std.bytes.Bytes.new()
+    put_namespace(mut out, ["live", "cam"])
+    assert out.view_of() == hex("02046c6976650363616d")
+}
+
+test "a namespace is split at slashes and may have no empty part" {
+    assert split_namespace("live/cam") == .Some(["live", "cam"])
+    assert split_namespace("one") == .Some(["one"])
+    for bad in ["", "/a", "a/", "a//b"] { assert split_namespace(bad) is .None }
+    let long = "a"
+    for _ in 0..31u64 { long = "$long/a" }
+    assert split_namespace(long) is .Some(_)
+    assert split_namespace("$long/a") is .None
+    assert split_namespace("x".repeat(4097)) is .None
+}

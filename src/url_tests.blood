@@ -1,0 +1,16 @@
+namespace bloodymoq
+
+test "a url gives the address, the authority and the path" {
+    assert Url.parse("moqt://red5.xrtc.xyz:4433")? == Url { host: "red5.xrtc.xyz", port: 4433, authority: "red5.xrtc.xyz:4433", path: "" }
+    assert Url.parse("moqt://h/app/x?token=a/b")? == Url { host: "h", port: 443, authority: "h", path: "/app/x?token=a/b" }
+    assert Url.parse("moqt://h?q=1")? == Url { host: "h", port: 443, authority: "h", path: "?q=1" }
+    assert Url.parse("MOQT://[::1]:4433/")? == Url { host: "::1", port: 4433, authority: "[::1]:4433", path: "/" }
+}
+
+test "a fragment stays with us" { assert Url.parse("moqt://h/a#msf:live--catalog")?.path == "/a" }
+
+test "bad urls say what is wrong" {
+    assert (try Url.parse("https://h/a")) == .Err(.Scheme)
+    for bad in ["moqt://", "moqt:///a", "moqt://:443", "moqt://[]:443"] { assert (try Url.parse(bad)) == .Err(.Host) }
+    for bad in ["moqt://h:", "moqt://h:0", "moqt://h:70000", "moqt://h:x", "moqt://[::1]443"] { assert (try Url.parse(bad)) == .Err(.Port) }
+}

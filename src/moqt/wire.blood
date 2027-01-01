@@ -1,0 +1,132 @@
+/// The pieces that every MOQT message is made of (draft 22 section 8).
+namespace bloodymoq.moqt
+
+/// The peer broke a rule. `code` is what to close the session with.
+@derive(Eq, Show)
+pub struct Violation { pub code: u64, pub why: str }
+
+pub const INTERNAL_ERROR: u64 = 0x1
+pub const PROTOCOL_VIOLATION: u64 = 0x3
+pub const DUPLICATE_TRACK_ALIAS: u64 = 0x5
+pub const KEY_VALUE_FORMATTING_ERROR: u64 = 0x6
+
+priv const MAX_FIELDS: u64 = 32
+pub const MAX_NAME: u64 = 4096
+priv const MAX_VALUE: u64 = 65535
+/// A property whose value is more properties.
+priv const IMMUTABLE: u64 = 0x0b
+
+pub fn broken(why: str) -> Violation { Violation { code: PROTOCOL_VIOLATION, why: why.clone() } }
+
+/// Reads one integer: as many leading ones as there are bytes after the first, not QUIC's form.
+/// Leaves `r` alone when it is cut short.
+pub fn take_vi64(mut r: std.bytes.Reader) -> Option<u64> {
+    let peek = r
+    let first = peek.u8()?
+    let more = (first ^ 0xff).leading_zeros().to_u64()
+    if r.remaining() <= more { return .None }
+    let v = r.u8()?.to_u64() & 0x7f >> more
+    for _ in 0..more { v = v << 8 | r.u8()?.to_u64() }
+    .Some(v)
+}
+
+/// Appends `v` in its shortest form.
+pub fn put_vi64(mut out: std.bytes.Bytes, v: u64) {
+    let more: u64 = 0
+    while more < 8 && v >> (7 * (more + 1)) != 0 { more += 1 }
+    if more == 8 {
+        out.push_byte(0xff)
+        out.push_u64_be(v)
+        return
+    }
+    let whole = v | ((0xff00u64 >> more) & 0xff) << (8 * more)
+    for i in 0..more + 1 { out.push_byte((whole >> (8 * (more - i)) & 0xff).to_u8()) }
+}
+
+/// Appends bytes with their length in front.
+pub fn put_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    put_vi64(mut out, bytes.len)
+    out.push_bytes(bytes)
+}
+
+@derive(Eq, Show)
+pub enum Value { Number { n: u64 }, Blob { bytes: Vec<u8> } }
+
+@derive(Eq, Show)
+pub struct Pair { pub kind: u64, pub value: Value }
+
+priv fn bad_pair(why: str) -> Violation { Violation { code: KEY_VALUE_FORMATTING_ERROR, why: why.clone() } }
+
+/// Reads key-value pairs until the bytes run out.
+pub fn take_pairs(bytes: [u8]) -> Vec<Pair> fails { Violation } {
+    let out: Vec<Pair> = []
+    let r = std.bytes.Reader.new(bytes)
+    let kind: u64 = 0
+    while r.remaining() > 0 {
+        let Some(delta) = take_vi64(mut r) else { fail bad_pair("a key is cut short") }
+        if delta > u64.MAX - kind { fail broken("a key is too large") }
+        kind += delta
+        let Some(n) = take_vi64(mut r) else { fail bad_pair("a value is cut short") }
+        if kind & 1 == 0 {
+            out.push(Pair { kind, value: .Number { n } })
+            continue
+        }
+        if n > MAX_VALUE { fail broken("a value is too long") }
+        let Some(b) = r.take(n) else { fail bad_pair("a value is cut short") }
+        out.push(Pair { kind, value: .Blob { bytes: b.to_vec() } })
+    }
+    out
+}
+
+/// As `take_pairs`, for the properties of tracks and objects: what the immutable block holds
+/// counts as if it stood beside it.
+pub fn take_properties(bytes: [u8]) -> Vec<Pair> fails { Violation } {
+    let out: Vec<Pair> = []
+    let list = take_pairs(bytes)?
+    for p in move list {
+        if p.kind == IMMUTABLE && p.value is .Blob { bytes } {
+            let inner = take_pairs(bytes)?
+            for q in move inner {
+                if q.kind == IMMUTABLE { fail broken("immutable properties inside immutable properties") }
+                out.push(move q)
+            }
+            continue
+        }
+        out.push(move p)
+    }
+    out
+}
+
+/// The first value of an even key.
+pub fn number(list: [Pair], kind: u64) -> Option<u64> {
+    for p in list { if p.kind == kind && p.value is .Number { n } { return .Some(n) } }
+    .None
+}
+
+/// The first value of an odd key.
+pub fn blob(list: [Pair], kind: u64) -> Option<Vec<u8>> {
+    for p in list { if p.kind == kind && p.value is .Blob { bytes } { return .Some(bytes.clone()) } }
+    .None
+}
+
+/// Appends an odd key and its value. `last` is the key before it, which must be smaller.
+pub fn put_blob(mut out: std.bytes.Bytes, mut last: u64, kind: u64, bytes: [u8]) requires kind & 1 == 1 && kind > last {
+    put_vi64(mut out, kind - last)
+    put_bytes(mut out, bytes)
+    last = kind
+}
+
+pub fn put_namespace(mut out: std.bytes.Bytes, fields: [str]) {
+    put_vi64(mut out, fields.len)
+    for f in fields { put_bytes(mut out, f) }
+}
+
+/// Splits `live/cam` into its fields. None if it has an empty one, or is more than MOQT allows.
+pub fn split_namespace(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for part in text.split("/") {
+        if part.len() == 0 { return .None }
+        out.push(part.clone())
+    }
+    if out.len() == 0 || out.len() > MAX_FIELDS || text.len() > MAX_NAME { .None } else { .Some(out) }
+}

@@ -1,0 +1,45 @@
+namespace bloodymoq
+
+/// What moqxr 0.4.26 published for a test clip, with the init data shortened.
+const MOQXR: str = r#"{"version":"draft-02","generatedAt":1798777076026,"tracks":[{"name":"vide_1","packaging":"cmaf","role":"video","isLive":true,"renderGroup":1,"initRef":"vide_1-init","codec":"avc1.64001E","framerate":30,"timescale":15360,"bitrate":2000000,"width":640,"height":360,"maxGrpSapStartingType":2},{"name":"soun_2","packaging":"cmaf","role":"audio","isLive":true,"renderGroup":1,"initRef":"soun_2-init","codec":"mp4a.40.2","timescale":48000,"bitrate":128000,"samplerate":48000,"channelConfig":"2"}],"initDataList":[{"id":"vide_1-init","type":"inline","data":"AAAA"},{"id":"soun_2-init","type":"track-property","data":"0x0F"}]}"#
+
+fn why(text: str) -> str { try { let _ = Catalog.read(text, ["live"])?; "" } catch { CatalogError { why } => why } }
+
+test "moqxr's catalog" {
+    let c = Catalog.read(MOQXR, ["live", "cam"])?
+    assert c.tracks.len() == 2 && c.init_data_list.len() == 2
+    let v = c.tracks[0].clone()
+    assert v.name == "vide_1" && v.packaging == "cmaf" && v.codec == .Some("avc1.64001E") && v.width == .Some(640) && v.height == .Some(360)
+    assert v.init_ref == .Some("vide_1-init") && v.render_group == .Some(1)
+    assert c.init_data_list[1].kind == "track-property" && c.init_data_list[1].data == "0x0F"
+    assert c.namespace_of(c.tracks[0]) == ["live", "cam"]
+}
+
+test "a track may live in another namespace" {
+    let c = Catalog.read(r#"{"version":"1","tracks":[{"name":"v","packaging":"loc","namespace":"a.b/c"}]}"#, ["live"])?
+    assert c.namespace_of(c.tracks[0]) == ["a.b", "c"]
+}
+
+test "each track is described on one line" {
+    let c = Catalog.read(MOQXR, ["live"])?
+    assert c.tracks[0].describe() == "vide_1: video, avc1.64001E, 640x360, 30 fps, 2000 kbit/s, cmaf"
+    assert c.tracks[1].describe() == "soun_2: audio, mp4a.40.2, 48000 Hz, 2 channels, 128 kbit/s, cmaf"
+    let c = Catalog.read(r#"{"version":"1","tracks":[{"name":"x","packaging":"loc","framerate":29.97,"encryptionScheme":"moq-secure-objects"}]}"#, ["live"])?
+    assert c.tracks[0].describe() == "x: 29.97 fps, loc, encrypted"
+}
+
+test "names cannot send commands to the terminal" {
+    let c = Catalog.read(r#"{"version":"1","tracks":[{"name":"a\u001b[2Jb\n\u009b","packaging":"loc"}]}"#, ["live"])?
+    assert c.tracks[0].describe() == "a?[2Jb??: loc"
+}
+
+test "a catalog we cannot use says why" {
+    assert why("{") != "" && why("") != ""
+    assert why(r#"{"version":"9","tracks":[]}"#) == "its version is 9, which we do not know"
+    assert why(r#"{"version":"1"}"#) == "it has no list of tracks"
+    assert why(r#"{"version":"draft-02","deltaUpdate":[]}"#) == "it has no list of tracks"
+    assert why(r#"{"version":"1","tracks":[{"name":"","packaging":"loc"}]}"#) == "a track has no name"
+    assert why(r#"{"version":"1","tracks":[{"name":"v","packaging":"loc","namespace":"a//b"}]}"#) == "a track's namespace is not valid"
+    assert why(r#"{"version":"1","tracks":[{"name":"v","packaging":"loc"},{"name":"v","packaging":"loc"}]}"#) == "two tracks are called v"
+    assert (try Catalog.read([0xff, 0xfe], ["live"])) is .Err(_)
+}

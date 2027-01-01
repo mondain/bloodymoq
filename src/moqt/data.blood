@@ -1,0 +1,169 @@
+/// The streams that carry objects (draft 22 sections 11.3 and 11.4).
+namespace bloodymoq.moqt
+
+priv const FETCH_HEADER: u64 = 0x05
+pub const PADDING: u64 = 0x132b3e28
+
+@derive(Copy, Eq, Show)
+pub enum Status { Normal, EndOfGroup, EndOfTrack }
+
+@derive(Eq, Show)
+pub struct Object {
+    pub group: u64
+    pub subgroup: u64
+    pub id: u64
+    pub status: Status
+    pub properties: Vec<Pair>
+    pub payload: Vec<u8>
+}
+
+/// A stream of objects, past its header.
+pub struct Objects {
+    /// Whether it is a fill, which answers a request, or part of a subscription.
+    pub fill: bool
+    /// The request's number for a fill, or else the track's alias.
+    pub owner: u64
+    /// The header's flags, for a subgroup.
+    priv flags: u64
+    /// What the last object said, which the next one leans on.
+    priv group: u64
+    priv subgroup: u64
+    priv id: u64
+    /// There was an object, or in a fill at least a range.
+    priv started: bool
+    /// In a fill, there was an object with a subgroup and a priority.
+    priv had_object: bool
+}
+
+/// Whether a stream of this type carries objects.
+pub fn carries_objects(kind: u64) -> bool { kind == FETCH_HEADER || kind < 0x80 && kind & 0x10 != 0 }
+
+/// Reads the rest of a header whose type was `kind`. None while it is not all there; `r` is then
+/// of no more use.
+pub fn Objects.begin(mut r: std.bytes.Reader, kind: u64) -> Option<Objects> fails { Violation } requires carries_objects(kind) {
+    let fill = kind == FETCH_HEADER
+    let Some(owner) = take_vi64(mut r) else { return .None }
+    let o = Objects { fill, owner, flags: kind, group: 0, subgroup: 0, id: 0, started: false, had_object: false }
+    if fill { return .Some(o) }
+    let Some(group) = take_vi64(mut r) else { return .None }
+    o.group = group
+    if kind & 6 == 6 { fail broken("a reserved subgroup form") }
+    if kind & 6 == 4 {
+        let Some(subgroup) = take_vi64(mut r) else { return .None }
+        o.subgroup = subgroup
+    }
+    // Its priority, which matters to relays.
+    if kind & 0x20 == 0 && r.u8() is .None { return .None }
+    .Some(o)
+}
+
+/// Reads one object. None, leaving `r` after the last whole one, while it is not all there.
+pub fn Objects.next(mut o: Objects, mut r: std.bytes.Reader) -> Option<Object> fails { Violation } {
+    if o.fill { next_filled(mut o, mut r)? } else { next_sent(mut o, mut r)? }
+}
+
+/// `a + b + 1`, which must not pass the largest number.
+priv fn after(a: u64, b: u64) -> u64 fails { Violation } {
+    if a == u64.MAX || b > u64.MAX - a - 1 { fail broken("an object's place is too large") }
+    a + b + 1
+}
+
+priv fn take_block(mut r: std.bytes.Reader) -> Option<[u8]> {
+    let n = take_vi64(mut r)?
+    r.take(n)
+}
+
+priv fn next_sent(mut o: Objects, mut r: std.bytes.Reader) -> Option<Object> fails { Violation } {
+    let peek = r
+    let Some(delta) = take_vi64(mut peek) else { return .None }
+    let properties: Vec<Pair> = []
+    if o.flags & 1 != 0 {
+        let Some(block) = take_block(mut peek) else { return .None }
+        properties = take_properties(block)?
+    }
+    let Some(len) = take_vi64(mut peek) else { return .None }
+    let status: Status = .Normal
+    if len == 0 {
+        let Some(code) = take_vi64(mut peek) else { return .None }
+        status = match code {
+            0 => .Normal
+            3 => .EndOfGroup
+            4 => .EndOfTrack
+            _ => fail broken("an unknown object status")
+        }
+        if status != .Normal && properties.len() > 0 { fail broken("properties on an object that is only a mark") }
+    }
+    let Some(payload) = peek.take(len) else { return .None }
+    let id = if o.started { after(o.id, delta)? } else { delta }
+    if !o.started && o.flags & 6 == 2 { o.subgroup = id }
+    o.id = id
+    o.started = true
+    let out = Object { group: o.group, subgroup: o.subgroup, id, status, properties, payload: payload.to_vec() }
+    let _ = r.skip(peek.pos() - r.pos())
+    .Some(out)
+}
+
+/// The group and object that the two differences lead to.
+priv fn place(o: Objects, group: Option<u64>, object: Option<u64>) -> Location fails { Violation } {
+    if !o.started {
+        let (Some(g), Some(i)) = (group, object) else { fail broken("a fill's first object does not say where it is") }
+        return Location { group: g, object: i }
+    }
+    let g = if group is .Some(d) { after(o.group, d)? } else { o.group }
+    let Some(d) = object else { return Location { group: g, object: after(o.id, 0)? } }
+    if group is .Some(_) { return Location { group: g, object: d } }
+    if d > u64.MAX - o.id { fail broken("an object's place is too large") }
+    Location { group: g, object: o.id + d }
+}
+
+priv fn next_filled(mut o: Objects, mut r: std.bytes.Reader) -> Option<Object> fails { Violation } {
+    while true {
+        let peek = r
+        let Some(flags) = take_vi64(mut peek) else { return .None }
+        let range = flags >= 0x80
+        if range && flags != 0x8c && flags != 0x10c && flags != 0x20c { fail broken("unknown fetch flags") }
+        let (group, object, subgroup): (Option<u64>, Option<u64>, Option<u64>) = (.None, .None, .None)
+        if flags & 8 != 0 {
+            group = take_vi64(mut peek)
+            if group is .None { return .None }
+        }
+        let datagram = flags & 0x40 != 0
+        if !range && !datagram && flags & 3 == 3 {
+            subgroup = take_vi64(mut peek)
+            if subgroup is .None { return .None }
+        }
+        if flags & 4 != 0 {
+            object = take_vi64(mut peek)
+            if object is .None { return .None }
+        }
+        if range {
+            let at = place(o, group, object)?
+            o.group = at.group
+            o.id = at.object
+            o.started = true
+            let _ = r.skip(peek.pos() - r.pos())
+            continue
+        }
+        let leans = flags & 0x10 == 0 || !datagram && (flags & 3 == 1 || flags & 3 == 2)
+        if leans && !o.had_object { fail broken("a fill's first object leans on one before it") }
+        if flags & 0x10 != 0 && peek.u8() is .None { return .None }
+        let properties: Vec<Pair> = []
+        if flags & 0x20 != 0 {
+            let Some(block) = take_block(mut peek) else { return .None }
+            properties = take_properties(block)?
+        }
+        let Some(payload) = take_block(mut peek) else { return .None }
+        let at = place(o, group, object)?
+        if datagram || flags & 3 == 0 { o.subgroup = 0 }
+        if !datagram && flags & 3 == 2 { o.subgroup = after(o.subgroup, 0)? }
+        if subgroup is .Some(s) { o.subgroup = s }
+        o.group = at.group
+        o.id = at.object
+        o.started = true
+        o.had_object = true
+        let out = Object { group: at.group, subgroup: o.subgroup, id: at.object, status: .Normal, properties, payload: payload.to_vec() }
+        let _ = r.skip(peek.pos() - r.pos())
+        return .Some(out)
+    }
+    .None
+}

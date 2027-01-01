@@ -1,0 +1,79 @@
+namespace bloodymoq.moqt
+
+fn only(text: str) -> Option<Message> fails { Violation } {
+    let bytes = hex(text)
+    let r = std.bytes.Reader.new(bytes)
+    let m = Message.take(mut r)?
+    if m is .None { assert r.pos() == 0 } else { assert r.remaining() == 0 }
+    m
+}
+
+test "SETUP names the authority, and the path when there is one" {
+    let out = std.bytes.Bytes.new()
+    put_setup(mut out, "h:1", "/a")
+    // Type 0x2f00, nine bytes: PATH (1) "/a", AUTHORITY (5) "h:1".
+    assert out.view_of() == hex("af00 0009 01022f61 0403683a31")
+    out.clear()
+    put_setup(mut out, "h", "")
+    assert out.view_of() == hex("af00 0003 050168")
+}
+
+test "a catalog SUBSCRIBE asks for what comes next, and a fill of the current group" {
+    let out = std.bytes.Bytes.new()
+    put_subscribe(mut out, 2, ["live", "c"], "catalog", .Current)
+    // Parameters: LOCATION_FILTER (0x21) Next Object (5), then FILL_PARAMETERS (0x23) holding
+    // LOCATION_FILTER relative start (1), one group back (1).
+    assert out.view_of() == hex("03 0019 02 02 046c697665 0163 07636174616c6f67 02 2105 02 03 210101")
+}
+
+test "a media SUBSCRIBE starts at the next group" {
+    let out = std.bytes.Bytes.new()
+    put_subscribe(mut out, 0, ["a"], "v", .NextGroup)
+    assert out.view_of() == hex("03 000a 00 01 0161 0176 01 210100")
+}
+
+test "a request is refused with a reason" {
+    let out = std.bytes.Bytes.new()
+    put_refusal(mut out, 3, "no")
+    assert out.view_of() == hex("05 0005 03 00 026e6f")
+}
+
+test "SUBSCRIBE_OK gives the alias, the largest object and the track's properties" {
+    // EXPIRES (8) = 0, LARGEST_OBJECT (9) = 4,1; then property 0x0e = 5.
+    assert only("04 0009 07 02 0800 010401 0e05")? is .Some(.SubscribeOk { alias, largest, properties })
+        && alias == 7 && largest == .Some(Location { group: 4, object: 1 }) && number(properties, 0x0e) == .Some(5)
+    assert only("04 0002 07 00")? is .Some(.SubscribeOk { largest, .. }) && largest is .None
+}
+
+test "the other replies" {
+    assert only("05 0005 10 00 026e6f")? == .Some(Message.RequestError { code: 16, retry: 0, reason: "no" })
+    assert only("0b 0003 02 05 00")? == .Some(Message.PublishDone { code: 2, streams: 5, reason: "" })
+    assert only("22 0006 02 090401 0701")? == .Some(Message.StateNotify)
+    assert only("10 0004 02 6162 05")? == .Some(Message.Goaway { uri: "ab", timeout: 5 })
+    assert only("af00 0002 0205")? == .Some(Message.Setup)
+}
+
+test "a redirect is read and its target left out" {
+    // REDIRECT (0x34), an empty reason, no URI, namespace "a", name "b".
+    assert only("05 0009 34 00 00 00 01 0161 0162")? is .Some(.RequestError { code, .. }) && code == 0x34
+}
+
+test "the server's own requests are known by their type and number" {
+    for kind in ["03", "06", "0d", "16", "1d", "50", "51"] {
+        assert only("$kind 0003 05 0000")? is .Some(.Request { id, .. }) && id == 5
+    }
+}
+
+test "a message that is cut short is left for later" {
+    for text in ["", "04", "04 00", "04 0002 07"] { assert only(text)? is .None }
+}
+
+test "messages that break the rules are refused" {
+    for (text, _) in [
+        ("04 0003 07 00 02", "pair"), ("04 0001 07", "short"), ("04 0003 07 01 21", "parameter"), ("04 0006 07 02 0800 0000", "repeat"),
+        ("05 0005 10 00 036e6f", "short"), ("0b 0004 02 05 00 00", "long"), ("01 0000", "type"), ("3f 0000", "type"),
+        ("10 0004 80 00 00 00", "long"), ("22 0003 01 1002", "value"), ("04 000b 07 01 ffffffffffffffffff", "short"),
+    ] {
+        assert (try only(text)) is .Err(_)
+    }
+}
