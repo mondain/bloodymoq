@@ -1,7 +1,7 @@
 /// `bloodymoq`: a Media over QUIC player for the terminal.
 Package {
     name: "bloodymoq"
-    version: "0.5.0"
+    version: "0.5.1"
     toolchain: "0.0.29"
     entry: "bloodymoq.main"
     src: "src"
