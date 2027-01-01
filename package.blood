@@ -1,11 +1,20 @@
 /// `bloodymoq`: a Media over QUIC player for the terminal.
 Package {
     name: "bloodymoq"
-    version: "0.2.0"
+    version: "0.3.0"
     toolchain: "0.0.29"
     entry: "bloodymoq.main"
     src: "src"
-    caps: [.Fs, .Net, .Clock, .Random, .Stdio, .Env]
+    caps: [.Fs, .Net, .Clock, .Random, .Stdio, .Env, .Tty, .Process]
+    ffi: Ffi {
+        symbols: ["bv_*"]
+        linux: Link {
+            c_sources: ["c/codec.c"]
+            c_flags: ["-std=gnu11", "-Wall", "-Wextra"]
+            libs: ["avcodec", "avutil"]
+            ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
+        }
+    }
     deps: [
         // A checkout beside this one, until `bloodyquic` is published.
         Dep { name: "bloodyquic", source: .Git { url: "file:///media/mondain/terrorbyte/workspace/github/bloodyquic", tag: "v0.2.0" }, caps: [.Fs, .Net, .Clock] }

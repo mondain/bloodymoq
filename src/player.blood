@@ -1,0 +1,267 @@
+/// Plays one broadcast in the terminal. One thread does everything, and never waits long.
+namespace bloodymoq
+
+/// What happened, for the summary at the end.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub shown: u64 = 0
+    /// Frames that came too late to show, or that we skipped to get back to live.
+    pub dropped: u64 = 0
+    /// Times there was nothing left to show.
+    pub stalls: u64 = 0
+    /// Objects and frames that made no sense.
+    pub damaged: u64 = 0
+}
+
+/// Decode ahead no further than this, since each picture is a whole frame of memory.
+priv const AHEAD: u64 = 4
+/// The longest sleep, so that keys work at once.
+priv const TURN: i64 = 5
+/// How long nothing may come before we give up, and how long after the end something still may.
+priv const PATIENCE_MS: i64 = 10_000
+priv const STRAGGLING_MS: i64 = 2000
+/// How often to look whether the window has changed, and to renew the line under the picture.
+priv const LOOK: i64 = 250
+
+priv struct Player {
+    title: str
+    /// The track's name, and its number in the session.
+    name: str
+    track: u64
+    unpacker: Unpacker
+    timeline: Timeline
+    pacer: bloodymoq.pacer.Pacer
+    decoder: Option<bloodymoq.codec.VideoDecoder>
+    config: Vec<u8>
+    pictures: std.VecDeque<bloodymoq.codec.Picture>
+    /// The picture on the screen.
+    luma: Vec<u8>
+    shape: (u64, u64)
+    aspect: f64
+    full_range: bool
+    /// Columns and rows of the window.
+    window: (u64, u64)
+    looked: i64
+    status: str
+    heard: i64
+    /// Since when the track is over, and why.
+    over: Option<(i64, str)>
+    quit: bool
+    stats: Stats
+}
+
+/// Why playing stopped, unless the user asked for it, and whether that is a failure.
+pub struct Ending { pub stats: Stats, pub why: Option<str>, pub failed: bool }
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+/// Plays video track `i` of the catalog until it ends or the user has had enough.
+pub fn play(mut link: bloodyquic.Link, mut e: Exchange, t: Terminal, catalog: Catalog, i: u64, title: str, buffer: u64) -> Ending
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc, bloodymoq.codec.Native }
+    requires i < catalog.tracks.len()
+{
+    let unpacker = Unpacker.new(catalog, catalog.tracks[i]) catch { MediaError { why } => return Ending { stats: Stats {}, why: .Some("cannot read the picture: $why"), failed: true } }
+    let track = e.session.subscribe(catalog.namespace_of(catalog.tracks[i]), catalog.tracks[i].name, .NextGroup)
+    let now = now_ms()
+    let p = Player {
+        title: title.clone(), name: catalog.tracks[i].name.clone(), track, unpacker, timeline: Timeline.new(), pacer: bloodymoq.pacer.Pacer.new(buffer.to_i64()),
+        decoder: .None, config: [], pictures: std.VecDeque.new(), luma: [], shape: (0, 0), aspect: 1.0, full_range: false,
+        window: t.size(), looked: now, status: "", heard: now, over: .None, quit: false, stats: Stats {},
+    }
+    let result = try p.run(mut link, mut e, t)
+    p.stats.dropped += p.timeline.dropped
+    while p.pictures.pop_front() is .Some(old) { old.release() }
+    if std.mem.take(mut p.decoder) is .Some(d) { d.close() }
+    match result {
+        .Ok(why) => Ending { stats: p.stats, why: move why, failed: false }
+        .Err(Trouble { why }) => Ending { stats: p.stats, why: .Some(why), failed: true }
+    }
+}
+
+priv struct Trouble { why: str }
+
+/// Returns why the broadcast is over, or none if the user quit.
+priv fn Player.run(mut p: Player, mut link: bloodyquic.Link, mut e: Exchange, t: Terminal) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc, bloodymoq.codec.Native }
+    fails { Trouble }
+{
+    let more = false
+    while true {
+        let now = now_ms()
+        let wake = if more { now } else { p.wake(now) }
+        link.turn(mut e.quic, wake.to_u64() * 1_000_000) catch { err => fail Trouble { why: "the network failed: ${err}" } }
+        now = now_ms()
+        e.pass(std.sys.Clock.now())
+        while e.session.next_event() is .Some(event) { p.take(event, now)? }
+        if e.session.failure() is .Some(v) { fail Trouble { why: "the server broke a rule: ${v.why}" } }
+        if e.ended is .Some(why) { fail Trouble { why: why_ended(why) } }
+        if p.over is .None && now - p.heard > PATIENCE_MS { fail Trouble { why: "nothing has come for 10 seconds" } }
+        for k in t.pressed() { if k == .Quit { return .None } }
+
+        p.pace(now)
+        more = p.decode(mut e, now)?
+        p.present(now)
+        p.look(t, now)
+        if p.quit { return .None }
+        if p.over is .Some((since, why)) && p.played_out(now, since, e.session.unfinished(p.track).len() > 0) { return .Some(why.clone()) }
+    }
+    .None
+}
+
+/// When to look at things again, unless the network wakes us.
+priv fn Player.wake(p: Player, now: i64) -> i64 {
+    let until = now + TURN
+    let (Some(at), Some(next)) = (p.pacer.position(now), p.pictures.front()) else { return until }
+    std.num.clamp<i64>(now + next.pts - at, now, until)
+}
+
+priv fn Player.played_out(p: Player, now: i64, since: i64, coming: bool) -> bool {
+    if now - since > STRAGGLING_MS + PATIENCE_MS { return true }
+    if coming && now - since <= STRAGGLING_MS || now - since < LOOK { return false }
+    p.pictures.len() == 0 && (p.timeline.waiting() == 0 || p.pacer.position(now) is .None)
+}
+
+priv fn Player.end(mut p: Player, now: i64, why: str) {
+    if p.over is .Some(_) { return }
+    p.over = .Some((now, why.clone()))
+    // Play what there is without waiting for more.
+    p.pacer.finish()
+}
+
+priv fn Player.take(mut p: Player, event: bloodymoq.moqt.Event, now: i64) fails { Trouble } {
+    match event {
+        .Object { track, object } if track == p.track => p.arrive(object, now)
+        .Object { object, .. } => if leaves_out(object, p.name) { p.end(now, "the broadcast no longer has the picture") }
+        .Subscribed { track, properties, .. } => if track == p.track {
+            p.heard = now
+            p.unpacker.learn(properties)
+        }
+        .Done { track, code, reason } => if track == p.track { p.end(now, with_reason("the broadcast ended (code $code)", reason)) }
+        .Refused { track, code, reason } => if track == p.track { fail Trouble { why: with_reason("the server refused the picture (code $code)", reason) } }
+        .Ready | .Cut { .. } | .Leaving { .. } => {}
+    }
+}
+
+priv fn Player.arrive(mut p: Player, o: bloodymoq.moqt.Object, now: i64) {
+    p.heard = now
+    if o.status != .Normal { return }
+    let samples = p.unpacker.unpack(o) catch {
+        _ => {
+            p.stats.damaged += 1
+            return
+        }
+    }
+    let last = samples[samples.len() - 1].pts
+    // Late ones say nothing about how far the broadcast is.
+    if p.timeline.push(Piece { group: o.group, id: o.id, config: p.unpacker.config.clone(), samples }) == .Newest { p.pacer.video_arrived(last) }
+}
+
+priv fn Player.pace(mut p: Player, now: i64) needs { bloodymoq.codec.Native } {
+    match p.pacer.tick(now) {
+        .None | .Start => {}
+        .Pause => p.stats.stalls += 1
+        .Resync => {
+            let _ = p.timeline.jump()
+            p.stats.dropped += p.pictures.len()
+            while p.pictures.pop_front() is .Some(old) { old.release() }
+        }
+    }
+}
+
+/// Decodes the next frames, if there is room for more pictures. Returns whether more can be done.
+priv fn Player.decode(mut p: Player, mut e: Exchange, now: i64) -> bool needs { bloodymoq.codec.Native } fails { Trouble } {
+    if p.pictures.len() >= AHEAD { return false }
+    match p.timeline.next(p.pacer.position(now), e.session.unfinished(p.track)) {
+        .None => return false
+        .Some(.Skip { before }) => e.session.abandon(p.track, before)
+        .Some(.Play { piece }) => {
+            p.configure(piece.config)?
+            for s in piece.samples {
+                let sent = if p.decoder is .Some(d) { if p.config.len() > 0 { d.send(s.bytes, s.pts) } else { d.send(with_start_codes(s.bytes), s.pts) } } else { true }
+                if !sent { p.stats.damaged += 1 }
+                p.collect()?
+            }
+        }
+    }
+    true
+}
+
+/// Moves every finished picture out of the decoder.
+priv fn Player.collect(mut p: Player) needs { bloodymoq.codec.Native } fails { Trouble } {
+    while true {
+        let got: Option<bloodymoq.codec.Picture> = if p.decoder is .Some(d) { d.receive() catch { err => fail cannot_decode(err) } } else { .None }
+        let Some(picture) = move got else { return }
+        p.pictures.push_back(move picture)
+    }
+}
+
+/// Opens a decoder for `config`, unless it is the one in use.
+priv fn Player.configure(mut p: Player, config: [u8]) needs { bloodymoq.codec.Native } fails { Trouble } {
+    if p.decoder is .Some(_) && config == p.config.view_of() { return }
+    if p.decoder is .Some(d) { d.flush() }
+    p.collect()?
+    if std.mem.take(mut p.decoder) is .Some(old) { old.close() }
+    p.decoder = .Some(bloodymoq.codec.VideoDecoder.open(config) catch { err => fail cannot_decode(err) })
+    p.config = config.to_vec()
+}
+
+priv fn cannot_decode(e: bloodymoq.codec.Error) -> Trouble {
+    Trouble { why: match e {
+        .Config => "the picture's configuration makes no sense"
+        .Format => "the picture is not 8-bit 4:2:0"
+        .Broken => "the decoder gave up"
+    } }
+}
+
+/// Shows the newest picture whose time has come.
+priv fn Player.present(mut p: Player, now: i64) needs { std.sys.Stdio, bloodymoq.codec.Native } {
+    let Some(at) = p.pacer.position(now) else { return }
+    let due: Option<bloodymoq.codec.Picture> = .None
+    while true {
+        let ready = if p.pictures.front() is .Some(next) { next.pts <= at } else { false }
+        if !ready { break }
+        if std.mem.take(mut due) is .Some(late) {
+            p.stats.dropped += 1
+            late.release()
+        }
+        due = p.pictures.pop_front()
+    }
+    let Some(picture) = move due else { return }
+    picture.luma(mut p.luma)
+    p.shape = (picture.width.to_u64(), picture.height.to_u64())
+    p.aspect = picture.aspect
+    p.full_range = picture.full_range
+    picture.release()
+    p.stats.shown += 1
+    p.draw()
+}
+
+priv fn Player.line(p: Player) -> str {
+    let state = if p.shape.0 == 0 { "waiting for the picture" } else if p.over is .None && !p.pacer.is_running() { "waiting for more" } else { "${p.shape.0}x${p.shape.1}" }
+    " ${p.title}  $state  ${p.stats.shown} shown, ${p.stats.dropped + p.timeline.dropped} dropped, ${p.stats.stalls} stalls  q quits"
+}
+
+priv fn Player.draw(mut p: Player) needs { std.sys.Stdio } {
+    let (columns, rows) = p.window
+    let (width, height) = p.shape
+    let picture: Vec<Vec<u8>> = []
+    if width > 0 && height > 0 && p.luma.len() == width * height && rows > 1 && columns > 0 {
+        let (across, down) = fit(p.aspect, columns, rows - 1)
+        picture = ascii(p.luma, width, height, across, down, p.full_range)
+    }
+    p.status = p.line()
+    // There is nobody left to see it.
+    if (try std.sys.Stdio.write_out(compose(picture, p.status, columns, rows))) is .Err(_) { p.quit = true }
+}
+
+/// Draws again if the window has changed, or if there is news while the picture stands still.
+priv fn Player.look(mut p: Player, t: Terminal, now: i64) needs { std.sys.Stdio, std.sys.Tty } {
+    if now - p.looked < LOOK { return }
+    p.looked = now
+    let window = t.size()
+    if window != p.window {
+        p.window = window
+        let _ = try std.sys.Stdio.write_out("\u{1b}[2J")
+        p.draw()
+    } else if p.line() != p.status { p.draw() }
+}

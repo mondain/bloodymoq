@@ -106,6 +106,13 @@ pub fn Session.failure(s: Session) -> Option<Violation> { s.failure.clone() }
 /// How many of the server's streams are not over, the control stream and replies included.
 pub fn Session.streams(s: Session) -> u64 { s.arriving.len() }
 
+/// Stops what still comes of a track's groups before the given one.
+pub fn Session.abandon(mut s: Session, track: u64, before: u64) {
+    let old: Vec<u64> = []
+    for a in s.arriving { if a.objects is .Some(o) && o.group < before && owner_of(s, a) == .Some(track) { old.push(a.id) } }
+    for id in old { give_up(mut s, id) }
+}
+
 /// The groups of a track that a stream is still open for.
 pub fn Session.unfinished(s: Session, track: u64) -> Vec<u64> {
     let out: Vec<u64> = []

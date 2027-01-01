@@ -1,0 +1,142 @@
+/// Puts a track's objects in order, and gives up on what is too late.
+namespace bloodymoq
+
+/// What an object brought.
+pub struct Piece {
+    pub group: u64
+    pub id: u64
+    /// What the decoder needs for it.
+    pub config: Vec<u8>
+    pub samples: Vec<Sample>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Arrival {
+    /// Further on than anything before.
+    Newest
+    /// It fills a hole.
+    Filled
+    /// Its turn has passed.
+    Late
+}
+
+pub enum Step {
+    Play { piece: Piece }
+    /// Nothing before this group is wanted any more.
+    Skip { before: u64 }
+}
+
+/// How long before its time a frame has to be with the decoder, in milliseconds.
+priv const LEAD: i64 = 50
+priv const MAX_PIECES: u64 = 4096
+priv const MAX_BYTES: u64 = 32 << 20
+
+pub struct Timeline {
+    /// In order, without repeats.
+    priv pieces: Vec<Piece>
+    priv bytes: u64
+    /// The group that is playing, and its next object.
+    priv group: Option<u64>
+    priv next_id: u64
+    /// Something is missing, so decoding cannot go on before the next start.
+    priv broken: bool
+    priv newest: Option<(u64, u64)>
+    /// Frames that came and will not be played.
+    pub dropped: u64
+}
+
+pub fn Timeline.new() -> Timeline {
+    Timeline { pieces: [], bytes: 0, group: .None, next_id: 0, broken: true, newest: .None, dropped: 0 }
+}
+
+pub fn Timeline.waiting(t: Timeline) -> u64 { t.pieces.len() }
+
+priv fn size(p: Piece) -> u64 {
+    let n: u64 = 0
+    for s in p.samples { n += s.bytes.len() }
+    n
+}
+
+/// Takes an object as it arrives.
+pub fn Timeline.push(mut t: Timeline, move p: Piece) -> Arrival {
+    if p.samples.len() == 0 { return .Late }
+    if t.group is .Some(g) && (p.group < g || p.group == g && p.id < t.next_id) {
+        t.dropped += p.samples.len()
+        return .Late
+    }
+    let i = t.pieces.len()
+    while i > 0 && (t.pieces[i - 1].group > p.group || t.pieces[i - 1].group == p.group && t.pieces[i - 1].id >= p.id) { i -= 1 }
+    if i < t.pieces.len() && t.pieces[i].group == p.group && t.pieces[i].id == p.id { return .Late }
+    let first = match t.newest {
+        .Some((g, id)) => p.group > g || p.group == g && p.id > id
+        .None => true
+    }
+    if first { t.newest = .Some((p.group, p.id)) }
+    t.bytes += size(p)
+    t.pieces.insert(i, move p) catch { _ => return .Late }
+    // Far more than we could be behind by: only the newest is of any use.
+    while t.pieces.len() > MAX_PIECES || t.bytes > MAX_BYTES { t.drop_first() }
+    if first { .Newest } else { .Filled }
+}
+
+priv fn Timeline.take_first(mut t: Timeline) -> Option<Piece> {
+    if t.pieces.len() == 0 { return .None }
+    let p = (try t.pieces.remove(0)).ok()?
+    t.bytes -= size(p)
+    .Some(move p)
+}
+
+priv fn Timeline.drop_first(mut t: Timeline) { if t.take_first() is .Some(p) { t.dropped += p.samples.len() } }
+
+priv fn among(list: [u64], n: u64) -> bool {
+    for x in list { if x == n { return true } }
+    false
+}
+
+/// What to do next, if anything, when `at` is being shown. `open` names the groups that are still
+/// coming in.
+pub fn Timeline.next(mut t: Timeline, at: Option<i64>, open: [u64]) -> Option<Step> {
+    while t.pieces.len() > 0 {
+        let (group, id) = (t.pieces[0].group, t.pieces[0].id)
+        let due = if at is .Some(now) { t.pieces[0].samples[0].pts <= now + LEAD } else { false }
+        let Some(current) = t.group else {
+            t.group = .Some(group)
+            continue
+        }
+        if group != current {
+            let follows = group == current.saturating_add(1) && !among(open, current)
+            if !follows && !due { return .None }
+            t.group = .Some(group)
+            t.next_id = 0
+            t.broken = true
+            if !follows { return .Some(.Skip { before: group }) }
+            continue
+        }
+        if id != t.next_id {
+            if !due { return .None }
+            t.broken = true
+        }
+        t.next_id = id.saturating_add(1)
+        if t.broken && !t.pieces[0].samples[0].key {
+            t.drop_first()
+            continue
+        }
+        t.broken = false
+        let Some(piece) = t.take_first() else { return .None }
+        return .Some(.Play { piece })
+    }
+    .None
+}
+
+/// Goes straight to the newest place where decoding can start. Returns how many frames that skips.
+pub fn Timeline.jump(mut t: Timeline) -> u64 {
+    let last: Option<u64> = .None
+    for i in 0..t.pieces.len() { if t.pieces[i].samples[0].key { last = .Some(i) } }
+    let Some(keep) = last else { return 0 }
+    let before = t.dropped
+    for _ in 0..keep { t.drop_first() }
+    t.group = .Some(t.pieces[0].group)
+    t.next_id = t.pieces[0].id
+    t.broken = true
+    t.dropped - before
+}

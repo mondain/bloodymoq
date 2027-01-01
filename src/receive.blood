@@ -33,10 +33,10 @@ pub fn Receiver.new(catalog: u64) -> Receiver { Receiver { tracks: [], catalog, 
 
 /// Expects track `i` of the catalog under the number `id`. False, with a note, if it cannot be read.
 pub fn Receiver.add(mut r: Receiver, c: Catalog, i: u64, id: u64) -> bool requires i < c.tracks.len() {
-    let name = printable(c.tracks[i].name)
+    let name = c.tracks[i].name.clone()
     let unpacker = Unpacker.new(c, c.tracks[i]) catch {
         MediaError { why } => {
-            r.notes.push("$name: $why")
+            r.notes.push("${printable(name)}: $why")
             return false
         }
     }
@@ -52,7 +52,7 @@ priv fn Receiver.index(r: Receiver, id: u64) -> Option<u64> {
 priv fn Receiver.end(mut r: Receiver, i: u64, why: str) {
     if r.tracks[i].over { return }
     r.tracks[i].over = true
-    r.notes.push("${r.tracks[i].name}: $why")
+    r.notes.push("${printable(r.tracks[i].name)}: $why")
 }
 
 /// Takes what happened in the session at `now`, in milliseconds.
@@ -74,7 +74,7 @@ priv fn Receiver.arrive(mut r: Receiver, i: u64, o: bloodymoq.moqt.Object, now: 
     r.tracks[i].to = now
     let list = r.tracks[i].unpacker.unpack(o) catch {
         MediaError { why } => {
-            if r.tracks[i].unreadable == 0 { r.notes.push("${r.tracks[i].name}: $why") }
+            if r.tracks[i].unreadable == 0 { r.notes.push("${printable(r.tracks[i].name)}: $why") }
             r.tracks[i].unreadable += 1
             return
         }
@@ -86,15 +86,17 @@ priv fn Receiver.arrive(mut r: Receiver, i: u64, o: bloodymoq.moqt.Object, now: 
     }
 }
 
+/// Whether an object is a newer catalog that no longer has a track of this name.
+pub fn leaves_out(o: bloodymoq.moqt.Object, name: str) -> bool {
+    if o.id != 0 || o.status != .Normal { return false }
+    let c = Catalog.read(o.payload, []) catch { _ => return false }
+    for t in c.tracks { if t.name == name { return false } }
+    true
+}
+
 /// A newer catalog ends the tracks that it leaves out. Nothing else in it matters here.
 priv fn Receiver.update(mut r: Receiver, o: bloodymoq.moqt.Object) {
-    if o.id != 0 || o.status != .Normal { return }
-    let c = Catalog.read(o.payload, []) catch { _ => return }
-    for i in 0..r.tracks.len() {
-        let there = false
-        for t in c.tracks { if printable(t.name) == r.tracks[i].name { there = true } }
-        if !there { r.end(i, "the broadcast no longer has it") }
-    }
+    for i in 0..r.tracks.len() { if leaves_out(o, r.tracks[i].name) { r.end(i, "the broadcast no longer has it") } }
 }
 
 /// Takes which of a track's groups have not all come. The two newest may well be on their way.
@@ -148,7 +150,7 @@ pub fn Receiver.report(r: Receiver, now: u64) -> Vec<str> {
         let took = std.num.max<u64>(t.to - (t.from ?? t.to), 1)
         let m = t.tally.missing()
         let quiet = if silent(t, now) is .Some(q) { "; nothing came for the last ${tenths(q, 1000)} s" } else { "" }
-        out.push("${t.name}: ${t.tally.objects} objects in ${t.tally.groups} groups, ${tenths(t.tally.bytes, 1_000_000)} MB, ${tenths(t.tally.objects.saturating_sub(1) * 1000, took)} a second; ${m.objects} objects and ${m.groups} groups missing, ${t.unfinished} groups unfinished, ${t.tally.repeats} twice, ${t.unreadable} unreadable, ${t.cut} streams cut short")
+        out.push("${printable(t.name)}: ${t.tally.objects} objects in ${t.tally.groups} groups, ${tenths(t.tally.bytes, 1_000_000)} MB, ${tenths(t.tally.objects.saturating_sub(1) * 1000, took)} a second; ${m.objects} objects and ${m.groups} groups missing, ${t.unfinished} groups unfinished, ${t.tally.repeats} twice, ${t.unreadable} unreadable, ${t.cut} streams cut short")
         out.push("   ${t.frames} frames, ${t.starts} to start from; ${lateness(t.tally, 50)} late half the time, ${lateness(t.tally, 99)} 99% of the time, ${lateness(t.tally, 100)} at worst$quiet")
     }
     out

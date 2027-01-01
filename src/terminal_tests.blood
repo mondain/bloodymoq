@@ -1,0 +1,15 @@
+namespace bloodymoq
+
+test "the keys we know" {
+    assert keys(b"m") == [Key.Mute] && keys(b"M") == [Key.Mute]
+    for quit in [b"q".to_vec(), b"Q".to_vec(), [3u8], [27u8]] { assert keys(quit) == [Key.Quit] }
+    assert keys(b"xyz ").len() == 0 && keys([]).len() == 0
+    assert keys(b"mq") == [Key.Mute, Key.Quit]
+}
+
+test "arrow keys and the like are not Esc" {
+    assert keys([27u8, 0x5b, 0x41]).len() == 0
+    assert keys([27u8, 0x5b, 0x31, 0x3b, 0x35, 0x43, 0x6d]) == [Key.Mute]
+    assert keys([27u8, 0x4f, 0x50, 0x71]) == [Key.Quit]
+    assert keys([27u8, 0x5b]).len() == 0
+}

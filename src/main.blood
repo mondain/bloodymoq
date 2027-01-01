@@ -1,11 +1,15 @@
 /// The command line.
 namespace bloodymoq
 
-@cli.Command(name: "bloodymoq", about: "List the tracks of a Media over QUIC broadcast, or see how well they arrive.")
+@cli.Command(name: "bloodymoq", about: "Play a Media over QUIC broadcast in the terminal.")
 @derive(cli.Command)
 pub struct Args {
     @cli.Command(help: "Accept any certificate, for a test server")
     insecure_skip_verify: bool,
+    @cli.Command(short: "l", help: "List the tracks and exit")
+    list: bool,
+    @cli.Command(short: "b", default: "300", value_name: "MS", help: "How far to stay behind live, in milliseconds")
+    buffer: u64,
     @cli.Command(short: "r", default: "0", value_name: "SECONDS", help: "Receive the picture and sound for this long without playing them, then report")
     receive: u64,
     @cli.Command(positional: true, help: "moqt://host[:port][/path]")
@@ -18,22 +22,30 @@ pub struct Args {
 priv const PATIENCE: u64 = 10_000_000_000
 /// How long objects may still be on their way after the server has announced the end.
 priv const STRAGGLING: u64 = 2_000_000_000
+/// Longer than this and the newest pictures would no longer fit in memory.
+priv const MAX_BUFFER: u64 = 30_000
 /// A day.
 priv const MAX_SECONDS: u64 = 86_400
 priv const SECOND: u64 = 1_000_000_000
+// Linux's names for a socket's receive buffer.
+priv const SOL_SOCKET: i32 = 1
+priv const SO_RCVBUF: i32 = 8
 priv const DOES_NOT_EXIST: u64 = 0x10
 /// The property that says how an object, or a whole track, is compressed (MSF section 12.1).
 priv const COMPRESSION: u64 = 0x78
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn main() -> u8 needs { std.sys.Tty, std.sys.Signals, std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let args = cli.parse<Args>(std.os.args()) catch { u => return cli.report(u) }
     let url = Url.parse(args.url) catch { e => return complain(explain(e)) }
     let Some(home) = bloodymoq.moqt.split_namespace(args.broadcast) else { return complain("the broadcast must be like live/stream1") }
     if args.receive > MAX_SECONDS { return complain("--receive takes at most $MAX_SECONDS seconds") }
+    let plays = !args.list && args.receive == 0
+    if plays && !std.sys.Stdio.is_tty(1) { return complain("the output is not a terminal, so there is nothing to draw on. Try --list or --receive") }
     let (link, e) = dial(url, !args.insecure_skip_verify) catch { NoDial { why } => return complain(why) }
     let _ = e.session.subscribe(home, "catalog", .Current)
     let result = match wait(mut link, mut e, home, std.sys.Clock.now() + PATIENCE) {
         .Found { catalog } if args.receive > 0 => receive(mut link, mut e, catalog, args.receive)
+        .Found { catalog } if plays => provide { bloodymoq.codec.Native } { show(mut link, mut e, catalog, args.broadcast, std.num.min<u64>(args.buffer, MAX_BUFFER)) }
         .Found { catalog } => {
             print_tracks(catalog)
             0
@@ -154,6 +166,26 @@ priv fn wait(mut link: bloodyquic.Link, mut e: Exchange, home: [str], patience: 
     }
     if !e.quic.is_confirmed() { return .Failed { why: why_ended(.Silence) } }
     last
+}
+
+/// Plays the picture, and then says how that went.
+priv fn show(mut link: bloodyquic.Link, mut e: Exchange, catalog: Catalog, title: str, buffer: u64) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Signals, std.os.Libc, bloodymoq.codec.Native }
+{
+    let choice = choose(catalog)
+    let Some(i) = choice.video else {
+        for line in choice.skipped { std.sys.Stdio.eprintln("skipped $line") }
+        return complain("there is no picture that we can play")
+    }
+    // The usual buffer holds less than a large key frame. If there can be no more, we make do.
+    let _ = try std.os.set_option(link.fd, SOL_SOCKET, SO_RCVBUF, 4 << 20)
+    let t = Terminal.open() catch { NoTerminal { why } => return complain(why) }
+    let end = play(mut link, mut e, t, catalog, i, printable(title), buffer)
+    t.close()
+    for line in choice.skipped { std.sys.Stdio.eprintln("skipped $line") }
+    std.sys.Stdio.eprintln("${end.stats.shown} frames shown, ${end.stats.dropped} dropped, ${end.stats.stalls} stalls, ${end.stats.damaged} damaged")
+    if end.why is .Some(why) { if end.failed { return complain(why) } else { std.sys.Stdio.eprintln(why) } }
+    0
 }
 
 /// Takes in the chosen tracks for a while and prints how well they came. Zero if they came whole.

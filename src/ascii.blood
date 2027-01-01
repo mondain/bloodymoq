@@ -1,0 +1,84 @@
+/// Draws pictures with characters.
+namespace bloodymoq
+
+/// From dark to light.
+priv const SHADES: [u8] = b" .:-=+*#%@"
+/// More characters than this cost time and show little more.
+priv const MAX_COLUMNS: u64 = 240
+priv const MAX_ROWS: u64 = 100
+
+/// How many columns and rows a picture of this shape takes in a window of the given size. A
+/// character is taken to be twice as tall as it is wide.
+pub fn fit(aspect: f64, columns: u64, rows: u64) -> (u64, u64) {
+    let most = std.num.clamp<u64>(columns, 1, MAX_COLUMNS)
+    let tall = std.num.clamp<u64>(rows, 1, MAX_ROWS)
+    // Also for a shape that is no number.
+    if !(aspect > 0.0) { return (most, tall) }
+    let wide = 2.0 * aspect
+    let across = tall.to_f64() * wide
+    if across <= most.to_f64() { return (std.num.clamp<u64>((across + 0.5).to_u64(), 1, most), tall) }
+    (most, std.num.clamp<u64>((most.to_f64() / wide + 0.5).to_u64(), 1, tall))
+}
+
+/// The pixels from `at` up to `to` that part `i` of `parts` covers, at least one.
+priv fn span(i: u64, parts: u64, size: u64) -> (u64, u64) requires parts > 0 && i < parts && size > 0 {
+    let at = i * size / parts
+    (at, std.num.max<u64>((i + 1) * size / parts, at + 1))
+}
+
+/// Draws a picture, given the brightness of each pixel. Each character shows the average of what it
+/// covers. `full` says that white is 255, and not 235 as is usual for video.
+pub fn ascii(luma: [u8], width: u64, height: u64, columns: u64, rows: u64, full: bool) -> Vec<Vec<u8>>
+    requires width > 0 && height > 0 && columns > 0 && rows > 0 && luma.len == width * height
+{
+    let out: Vec<Vec<u8>> = []
+    for r in 0..rows {
+        let (top, bottom) = span(r, rows, height)
+        let sums = std.Vec.filled<u64>(columns, 0)
+        for y in top..bottom {
+            let line = luma[y * width..(y + 1) * width]
+            for c in 0..columns {
+                let (left, right) = span(c, columns, width)
+                let sum: u64 = 0
+                for p in line[left..right] { sum += p.to_u64() }
+                sums[c] += sum
+            }
+        }
+        let text: Vec<u8> = []
+        for c in 0..columns {
+            let (left, right) = span(c, columns, width)
+            let mean = sums[c] / ((right - left) * (bottom - top))
+            let light = if full { mean } else { std.num.min<u64>(mean.saturating_sub(16) * 255 / 219, 255) }
+            text.push(SHADES[light * 10 / 256])
+        }
+        out.push(move text)
+    }
+    out
+}
+
+/// The bytes that put a picture in the middle of a window, and a line of status under it.
+pub fn compose(picture: [Vec<u8>], status: str, columns: u64, rows: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\u{1b}[H")
+    let room = rows.saturating_sub(1)
+    let top = room.saturating_sub(picture.len) / 2
+    for r in 0..room {
+        let used: u64 = 0
+        if r >= top && r - top < picture.len {
+            let line = picture[r - top].view_of()
+            let n = std.num.min<u64>(line.len, columns)
+            let left = (columns - n) / 2
+            for _ in 0..left { out.push_byte(0x20) }
+            out.push_bytes(line[..n])
+            used = left + n
+        }
+        // At the edge of the window this would take the last character away.
+        if used < columns { out.push_str("\u{1b}[K") }
+        out.push_str("\r\n")
+    }
+    let text: [u8] = status
+    let n = std.num.min<u64>(text.len, columns)
+    out.push_bytes(text[..n])
+    if n < columns { out.push_str("\u{1b}[K") }
+    out.into_vec()
+}

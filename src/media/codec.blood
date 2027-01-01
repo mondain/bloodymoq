@@ -1,0 +1,149 @@
+/// H.264 and AAC decoding through libavcodec, the only thing FFmpeg does here.
+namespace bloodymoq.codec
+
+/// The functions in `c/codec.c`. Handles and plane addresses are C pointers carried as `u64`.
+pub extern service Native {
+    fn open(audio: i32, config: [u8]) -> u64 = "bv_open"
+    fn send(decoder: u64, data: [u8], pts: i64) -> i32 = "bv_send"
+    fn flush(decoder: u64) = "bv_flush"
+    fn picture(decoder: u64, mut out: CPicture) -> i32 = "bv_picture"
+    fn luma(frame: u64, mut out: [u8]) -> u64 = "bv_luma"
+    fn release(frame: u64) = "bv_release"
+    fn sound(decoder: u64, mut samples: [f32], mut out: CSound) -> i32 = "bv_sound"
+    fn close(decoder: u64) = "bv_close"
+}
+
+/// `struct bv_picture`.
+@repr(C) @derive(Copy)
+pub struct CPicture {
+    frame: u64 = 0
+    planes: [u64; 3] = [0, 0, 0]
+    strides: [i32; 3] = [0, 0, 0]
+    width: i32 = 0
+    height: i32 = 0
+    aspect_num: i32 = 0
+    aspect_den: i32 = 0
+    semi_planar: i32 = 0
+    full_range: i32 = 0
+    pts: i64 = 0
+}
+
+/// `struct bv_sound`.
+@repr(C) @derive(Copy)
+pub struct CSound { pts: i64 = 0, rate: i32 = 0, channels: i32 = 0, frames: i32 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The stream's codec configuration makes no sense to the decoder.
+    Config
+    /// The pictures are not 8-bit 4:2:0, or the sound has a sample format or size not handled here.
+    Format
+    /// The decoder gave up.
+    Broken
+}
+
+/// How a picture's chroma is stored.
+@derive(Copy, Eq, Show)
+pub enum Layout {
+    /// Separate U and V planes.
+    Planar
+    /// One plane of alternating U and V.
+    SemiPlanar
+}
+
+/// A decoded picture, which stays in FFmpeg's memory until `release`.
+pub struct Picture {
+    pub width: u32
+    pub height: u32
+    pub pts: i64
+    pub layout: Layout
+    /// The shape to show it in, which differs from `width`/`height` when pixels aren't square.
+    pub aspect: f64
+    /// Black is 0 and white 255, rather than 16 and 235.
+    pub full_range: bool
+    pub raw: CPicture
+}
+
+/// One block of decoded sound.
+@derive(Copy, Eq, Show)
+pub struct Sound { pub pts: i64, pub rate: u32, pub channels: u32, pub frames: u64 }
+
+/// Room for the longest AAC frame (2048 samples) in eight channels.
+pub const MAX_SAMPLES: u64 = 16384
+
+pub struct VideoDecoder { priv handle: u64 }
+pub struct AudioDecoder { priv handle: u64 }
+
+priv fn open(audio: bool, config: [u8]) -> u64 needs { Native } fails { Error } {
+    let handle = Native.open(if audio { 1 } else { 0 }, config)
+    if handle == 0 { fail .Config }
+    handle
+}
+
+/// Opens a decoder for an `AVCDecoderConfigurationRecord`, or with nothing for a stream with start
+/// codes that carries its own configuration.
+pub fn VideoDecoder.open(config: [u8]) -> VideoDecoder needs { Native } fails { Error } {
+    VideoDecoder { handle: open(false, config)? }
+}
+
+/// Queues one access unit. `false` means it was damaged and skipped.
+pub fn VideoDecoder.send(d: VideoDecoder, data: [u8], pts: i64) -> bool needs { Native } {
+    Native.send(d.handle, data, pts) == 0
+}
+
+/// Says no more data is coming, which releases pictures held back for reordering.
+pub fn VideoDecoder.flush(d: VideoDecoder) needs { Native } { Native.flush(d.handle) }
+
+/// The next picture in display order, if one is ready. The caller must `release` it.
+pub fn VideoDecoder.receive(d: VideoDecoder) -> Option<Picture> needs { Native } fails { Error } {
+    let c = CPicture {}
+    let got = Native.picture(d.handle, mut c)
+    if got == 0 { return .None }
+    if got == -2 { fail .Format }
+    if got < 0 { fail .Broken }
+    let width = c.width.to_f64()
+    let pixel = if c.aspect_num > 0 && c.aspect_den > 0 { c.aspect_num.to_f64() / c.aspect_den.to_f64() } else { 1.0 }
+    .Some(Picture {
+        width: c.width.to_u32(),
+        height: c.height.to_u32(),
+        pts: c.pts,
+        layout: if c.semi_planar != 0 { .SemiPlanar } else { .Planar },
+        aspect: width * pixel / c.height.to_f64(),
+        full_range: c.full_range != 0,
+        raw: c,
+    })
+}
+
+pub fn VideoDecoder.close(move d: VideoDecoder) needs { Native } { Native.close(d.handle) }
+
+/// Copies the brightness of every pixel, row after row.
+pub fn Picture.luma(p: Picture, mut out: Vec<u8>) needs { Native } {
+    let n = p.width.to_u64() * p.height.to_u64()
+    if out.len() != n { out = std.Vec.filled<u8>(n, 0) }
+    let _ = Native.luma(p.raw.frame, mut out)
+}
+
+/// Gives the picture's memory back to FFmpeg.
+pub fn Picture.release(move p: Picture) needs { Native } { Native.release(p.raw.frame) }
+
+/// Opens a decoder for an `AudioSpecificConfig`.
+pub fn AudioDecoder.open(config: [u8]) -> AudioDecoder needs { Native } fails { Error } {
+    AudioDecoder { handle: open(true, config)? }
+}
+
+/// Queues one AAC frame. `false` means it was damaged and skipped.
+pub fn AudioDecoder.send(d: AudioDecoder, data: [u8], pts: i64) -> bool needs { Native } {
+    Native.send(d.handle, data, pts) == 0
+}
+
+/// Writes the next block of interleaved samples to `samples`, which needs `MAX_SAMPLES` of room.
+pub fn AudioDecoder.receive(d: AudioDecoder, mut samples: [f32]) -> Option<Sound> needs { Native } fails { Error } {
+    let c = CSound {}
+    let got = Native.sound(d.handle, mut samples, mut c)
+    if got == 0 { return .None }
+    if got == -2 { fail .Format }
+    if got < 0 { fail .Broken }
+    .Some(Sound { pts: c.pts, rate: c.rate.to_u32(), channels: c.channels.to_u32(), frames: c.frames.to_u64() })
+}
+
+pub fn AudioDecoder.close(move d: AudioDecoder) needs { Native } { Native.close(d.handle) }

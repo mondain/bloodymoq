@@ -72,3 +72,19 @@ pub fn Unpacker.unpack(mut u: Unpacker, o: bloodymoq.moqt.Object) -> Vec<Sample>
     }
     [Sample { pts: to_ms(at.to_i64(), scale), key, bytes: o.payload.clone() }]
 }
+
+/// Turns the four-byte lengths in front of a frame's parts into start codes, which is what a decoder
+/// expects that was given no config. Anything else is left as it is.
+pub fn with_start_codes(frame: [u8]) -> Vec<u8> {
+    let out = frame.to_vec()
+    let at: u64 = 0
+    while at + 4 <= frame.len {
+        let len = frame[at].to_u64() << 24 | frame[at + 1].to_u64() << 16 | frame[at + 2].to_u64() << 8 | frame[at + 3].to_u64()
+        // A length of one is a start code already (LOC draft 05 section 2.1).
+        if at == 0 && len == 1 || len > frame.len - at - 4 { return frame.to_vec() }
+        for i in 0..3u64 { out[at + i] = 0 }
+        out[at + 3] = 1
+        at += 4 + len
+    }
+    if at == frame.len { out } else { frame.to_vec() }
+}

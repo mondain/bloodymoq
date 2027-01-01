@@ -1,0 +1,53 @@
+namespace bloodymoq
+
+fn drawn(luma: [u8], width: u64, height: u64, columns: u64, rows: u64, full: bool) -> str {
+    let lines: Vec<str> = []
+    for l in ascii(luma, width, height, columns, rows, full) { lines.push(std.text.from_utf8_lossy(l)) }
+    std.text.join(lines, "/")
+}
+
+test "brightness becomes one of ten shades" {
+    let ramp: Vec<u8> = []
+    for i in 0..10u64 { ramp.push((i * 255 / 9).to_u8()) }
+    assert drawn(ramp, 10, 1, 10, 1, true) == " .:-=+*#%@"
+    // Video keeps black at 16 and white at 235, and a little may go past them.
+    assert drawn([0, 16, 126, 235, 255], 5, 1, 5, 1, false) == "  +@@"
+}
+
+test "a character is the average of what it covers" {
+    let p: Vec<u8> = [0, 255, 255, 255,  255, 0, 255, 255,  0, 0, 0, 0,  0, 0, 255, 255]
+    assert drawn(p, 4, 4, 2, 2, true) == "=@/ ="
+    // Parts of different sizes: one pixel, then two.
+    assert drawn([255, 0, 0], 3, 1, 2, 1, true) == "@ "
+}
+
+test "a picture smaller than its characters is repeated" {
+    assert drawn([0, 255], 2, 1, 4, 2, true) == "  @@/  @@"
+}
+
+test "the picture keeps its shape" {
+    // A character is twice as tall as it is wide.
+    assert fit(16.0 / 9.0, 200, 50) == (178, 50)
+    assert fit(16.0 / 9.0, 80, 50) == (80, 23)
+    assert fit(16.0 / 9.0, 1000, 1000) == (240, 68)
+    assert fit(0.5, 1000, 1000) == (100, 100)
+    assert fit(100.0, 80, 24) == (80, 1)
+    assert fit(0.001, 80, 24) == (1, 24)
+}
+
+test "a frame fills the window and never scrolls it" {
+    let out = std.text.from_utf8_lossy(compose([b"ab".to_vec(), b"cd".to_vec()], "status line", 6, 4))
+    // Home, the picture in the middle of three lines, then the status cut to the width. A full line
+    // is not cleared behind, as that would take its last character.
+    assert out == "\u{1b}[H  ab\u{1b}[K\r\n  cd\u{1b}[K\r\n\u{1b}[K\r\nstatus"
+}
+
+test "a window too small for anything is no trouble" {
+    for (c, r) in [(0u64, 0u64), (1, 1), (1, 0), (0, 5), (2, 1)] {
+        let lines: Vec<Vec<u8>> = []
+        if r > 1 && c > 0 { lines.push(b"a".to_vec()) }
+        let _ = compose(lines, "status", c, r)
+        let (w, h) = fit(1.5, c, r)
+        assert w >= 1 && h >= 1
+    }
+}

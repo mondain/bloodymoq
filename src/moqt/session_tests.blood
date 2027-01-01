@@ -281,3 +281,13 @@ test "a track's unfinished groups are those whose streams are open" {
     s.arrive(DATA, [], true, 0)
     assert s.unfinished(0) == [6u64]
 }
+
+test "giving up on old groups stops their streams and no others" {
+    let s = agreed()
+    for g in 5..8u64 { s.arrive(DATA + 4 * (g - 5), hex("30 07 0$g 00 02 aabb"), false, 0) }
+    let _ = events(mut s)
+    s.abandon(0, 7)
+    assert commands(mut s) == [Command.Stop { id: DATA }, Command.Stop { id: DATA + 4 }] && s.unfinished(0) == [7u64]
+    s.abandon(9, 100)
+    assert commands(mut s).len() == 0
+}

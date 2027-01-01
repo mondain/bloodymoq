@@ -1,0 +1,90 @@
+/// The terminal that we draw on: its size, its keys, and giving it back as it was.
+namespace bloodymoq
+
+@derive(Copy, Eq, Show)
+pub enum Key { Mute, Quit }
+
+/// The keys that we know in what the terminal sent.
+pub fn keys(bytes: [u8]) -> Vec<Key> {
+    let out: Vec<Key> = []
+    let i: u64 = 0
+    while i < bytes.len {
+        let b = bytes[i]
+        i += 1
+        if b == 0x6d || b == 0x4d { out.push(.Mute) }
+        if b == 0x71 || b == 0x51 || b == 3 { out.push(.Quit) }
+        if b != 27 { continue }
+        // Esc comes alone. Arrows and the like start with it and go on.
+        if i == bytes.len {
+            out.push(.Quit)
+            break
+        }
+        let kind = bytes[i]
+        i += 1
+        if kind == 0x4f { i += 1 }
+        if kind != 0x5b { continue }
+        while i < bytes.len && (bytes[i] < 0x40 || bytes[i] > 0x7e) { i += 1 }
+        i += 1
+    }
+    out
+}
+
+/// Why there is no terminal to draw on.
+pub struct NoTerminal { pub why: str }
+
+pub linear struct Terminal {
+    priv fd: std.os.Fd
+    priv before: std.sys.TtyMode
+    priv signals: std.sys.SignalWatcher
+}
+
+/// Another screen, without a cursor.
+priv const ENTER: str = "\u{1b}[?1049h\u{1b}[?25l\u{1b}[2J"
+priv const LEAVE: str = "\u{1b}[?25h\u{1b}[?1049l"
+
+/// Takes over the terminal. It must be given back with `close`, whatever happens.
+pub fn Terminal.open() -> Terminal needs { std.sys.Fs, std.sys.Tty, std.sys.Signals, std.sys.Stdio } fails { NoTerminal } {
+    if !std.sys.Stdio.is_tty(1) { fail NoTerminal { why: "the output is not a terminal, so there is nothing to draw on" } }
+    // Opened anew, so that not waiting for keys does not change how the shell reads them.
+    let fd = std.sys.Fs.open("/dev/tty", .ReadNonBlock) catch { _ => fail NoTerminal { why: "there is no terminal to read keys from" } }
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch {
+        _ => {
+            std.sys.Fs.close_quiet(move fd)
+            fail NoTerminal { why: "cannot watch for signals" }
+        }
+    }
+    let before = std.sys.Tty.raw_mode(fd) catch {
+        _ => {
+            let _ = try std.sys.Signals.close(move signals)
+            std.sys.Fs.close_quiet(move fd)
+            fail NoTerminal { why: "cannot change how the terminal works" }
+        }
+    }
+    let _ = try std.sys.Stdio.write_out(ENTER)
+    Terminal { fd, before, signals }
+}
+
+pub fn Terminal.close(move t: Terminal) needs { std.sys.Fs, std.sys.Tty, std.sys.Signals, std.sys.Stdio } {
+    let Terminal { fd, before, signals } = t
+    let _ = try std.sys.Stdio.write_out(LEAVE)
+    let _ = try std.sys.Tty.restore(fd, before)
+    let _ = try std.sys.Signals.close(move signals)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Columns and rows.
+pub fn Terminal.size(t: Terminal) -> (u64, u64) needs { std.sys.Tty } {
+    let w = std.sys.Tty.winsize(t.fd) catch { _ => return (80, 24) }
+    // Some terminals do not know.
+    if w.cols == 0 || w.rows == 0 { (80, 24) } else { (w.cols.to_u64(), w.rows.to_u64()) }
+}
+
+/// The keys pressed since the last time. Being told to stop counts as one.
+pub fn Terminal.pressed(t: Terminal) -> Vec<Key> needs { std.sys.Signals, std.os.Libc } {
+    let buffer: Vec<u8> = std.Vec.filled<u8>(256, 0)
+    let n = t.fd.read(mut buffer) catch { _ => 0 }
+    let out = keys(buffer[..n])
+    let told = std.sys.Signals.try_recv(t.signals) catch { _ => .None }
+    if told is .Some(_) { out.push(.Quit) }
+    out
+}

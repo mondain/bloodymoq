@@ -59,3 +59,9 @@ test "CMAF takes its init segment from the catalog" {
     assert (try unpacker(text, 1)) is .Err(MediaError { why }) && why == "its init data is not in the catalog"
     assert (try unpacker(text, 2)) is .Err(MediaError { why }) && why == "its init data is for sound"
 }
+
+test "without a config, lengths become the start codes that the decoder then expects" {
+    assert with_start_codes([0, 0, 0, 2, 0x65, 1, 0, 0, 0, 1, 0x41]) == [0u8, 0, 0, 1, 0x65, 1, 0, 0, 0, 1, 0x41]
+    // Already so, or not to be understood.
+    for same in [[0u8, 0, 0, 1, 0x65, 1, 2, 3].to_vec(), [0u8, 0, 0, 9, 1], [0u8, 0], [], [0u8, 0, 0, 1, 0x67, 0, 0, 0, 2, 1, 2]] { assert with_start_codes(same) == same }
+}

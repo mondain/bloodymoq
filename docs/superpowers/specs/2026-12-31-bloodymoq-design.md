@@ -1,6 +1,6 @@
 # bloodymoq: a Media over QUIC player in Blood
 
-Status: approved 2026-12-31. Milestones 1 and 2 work, tested against the Red5 relay on that date: the program lists a broadcast's tracks, or receives them and reports. Ten minutes each of CMAF and LOC came whole, 92,235 objects, none more than 36 ms later than the quickest. Milestone 3 is next.
+Status: approved 2026-12-31. Milestones 1 to 3 work, tested against the Red5 relay on that date: the program plays a broadcast's picture as ASCII, without sound yet, lists its tracks, or receives them and reports. Ten minutes each of CMAF and LOC came whole, 92,235 objects, none more than 36 ms later than the quickest. Milestone 4 is next.
 
 ## Intent
 
@@ -57,7 +57,7 @@ Publishing, other drafts, DRM, seeking and replay, LOCMAF, switching between qua
 | `timeline` | Orders objects across streams, drops what is too late |
 | `ascii` | A luma plane in, characters out |
 | `codec`, `pacer`, `speaker` | From `bloodyvid` |
-| `terminal` | Alternate screen, size, keys, restore on exit |
+| `terminal` | Alternate screen, size, keys, restore on exit. Keys come from `/dev/tty`, opened separately so that the shell's own input is left alone |
 | `player`, `main` | The loop and the command line |
 
 ### Session
@@ -83,11 +83,11 @@ Objects can arrive before the SUBSCRIBE_OK that names their alias, so unknown al
 - **LOC:** one frame per object. Timestamp is property 0x10 in Timescale 0x08 units; video config is 0x0D and audio config 0x0F. moqxr sends both on every object, with length-prefixed video. LOC also allows video with start codes and no config at all, so `codec.c` must accept an empty config for H.264; `bloodyvid`'s copy refuses it.
 - **CMAF:** read avcC and esds from the init segment; then `tfdt`, `tfhd`, `trun` and `mdat` from each object. All samples in all `moof`/`mdat` pairs of an object are played. moqy handles only a single `mdat`.
 - Both produce `bloodyvid`'s packet: milliseconds, decode order, a keyframe flag and bytes.
-- **Ordering:** play groups in order. When a newer group is ready and the current one has nothing to show by its deadline, drop the rest of the current group and send STOP_SENDING on its streams.
+- **Ordering:** play groups in order. When a newer group is ready and the current one has nothing to show by its deadline, drop the rest of the current group and send STOP_SENDING on its streams. When an object is missing inside a group, nothing more is decoded until the next key frame, so there is a short freeze rather than a smeared picture.
 
 ### Display
 
-- moqy's ten shades, ` .:-=+*#%@`, from the decoder's Y plane directly, so no colour conversion or scaler is needed.
+- moqy's ten shades, ` .:-=+*#%@`, from the decoder's Y plane directly, so no colour conversion or scaler is needed. Video black (16) and white (235) are stretched to the whole range of shades.
 - Each character is the average of the pixels it covers, not a single sample, which should flicker less.
 - The picture keeps its shape, taking a character as twice as tall as it is wide. moqy stretches to fill.
 - At most 240 by 100 characters. The terminal size is read again on SIGWINCH or once a second.
@@ -99,6 +99,7 @@ Objects can arrive before the SUBSCRIBE_OK that names their alias, so unknown al
 
 | Option | Effect |
 |---|---|
+| `-l`, `--list` | List the tracks and exit |
 | `-r`, `--receive SECONDS` | Receive the chosen tracks without playing them, then report. Exit 0 only if they came whole |
 | `-b`, `--buffer MS` | How far to stay behind live (default 300) |
 | `-m`, `--mute` | Start muted |

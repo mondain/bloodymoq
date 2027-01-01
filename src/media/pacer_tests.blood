@@ -1,0 +1,110 @@
+namespace bloodymoq.pacer
+
+/// A pacer with a 200 ms buffer that started at wall time 0 with media 0 to 200.
+priv fn running() -> Pacer needs { std.test.Asserts } {
+    let p = Pacer.new(200)
+    p.audio_arrived(0)
+    p.audio_arrived(200)
+    assert p.tick(0) == .Start
+    p
+}
+
+test "waits until the buffer is full, then starts at the first timestamp" {
+    let p = Pacer.new(200)
+    assert p.tick(0) == .None
+    p.video_arrived(5000)
+    assert p.tick(10) == .None
+    assert p.position(10).is_none()
+    p.video_arrived(5199)
+    assert p.tick(20) == .None
+    p.video_arrived(5200)
+    assert p.tick(30) == .Start
+    assert p.position(30) == .Some(5000)
+}
+
+test "the clock runs at wall speed" {
+    let p = running()
+    assert p.position(150) == .Some(150)
+}
+
+test "running dry pauses, and playback resumes where it stopped" {
+    let p = running()
+    assert p.tick(200) == .Pause
+    assert p.position(250).is_none()
+    p.audio_arrived(390)
+    assert p.tick(300) == .None
+    p.audio_arrived(400)
+    assert p.tick(310) == .Start
+    assert p.position(310) == .Some(200)
+}
+
+test "a burst far ahead of the clock skips to live" {
+    let p = running()
+    p.audio_arrived(5000)
+    assert p.tick(10) == .Resync
+    p.audio_arrived(5020)
+    assert p.tick(20) == .None
+    p.audio_arrived(5220)
+    assert p.tick(220) == .Start
+    assert p.position(220) == .Some(5020)
+}
+
+test "a modest lead is left alone" {
+    let p = running()
+    p.audio_arrived(1000)
+    assert p.tick(10) == .None
+}
+
+test "timestamps that jump back restart the clock" {
+    let p = Pacer.new(200)
+    p.video_arrived(90000)
+    p.video_arrived(90200)
+    assert p.tick(0) == .Start
+    p.video_arrived(0)
+    assert p.tick(10) == .Resync
+    p.video_arrived(33)
+    p.video_arrived(233)
+    assert p.tick(210) == .Start
+    assert p.position(210) == .Some(33)
+}
+
+test "sound that stops does not freeze the picture" {
+    let p = running()
+    for i in 1..=100i64 {
+        p.video_arrived(200 + i * 33)
+        let _ = p.tick(i * 33)
+    }
+    assert p.position(3300).is_some()
+}
+
+test "after the end the rest plays out without rebuffering" {
+    let p = running()
+    p.finish()
+    assert p.tick(190) == .None
+    assert p.tick(900) == .None
+    assert p.position(900) == .Some(900)
+}
+
+test "a stream shorter than the buffer still plays once it ends" {
+    let p = Pacer.new(200)
+    p.video_arrived(40)
+    assert p.tick(0) == .None
+    p.finish()
+    assert p.tick(1) == .Start
+    assert p.position(1) == .Some(40)
+}
+
+test "small sound drift is corrected gradually and large drift at once" {
+    let p = running()
+    p.follow_audio(100, 90)
+    assert p.position(100) == .Some(99)
+    p.follow_audio(100, 20)
+    assert p.position(100) == .Some(20)
+}
+
+test "is running only between start and pause" {
+    let p = running()
+    assert p.is_running()
+    let _ = p.tick(200)
+    assert !p.is_running()
+}

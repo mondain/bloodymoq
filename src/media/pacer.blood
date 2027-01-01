@@ -1,0 +1,120 @@
+/// Decides when to play: a jitter buffer and a clock, in media milliseconds. Pure, so time is an input.
+namespace bloodymoq.pacer
+
+/// What the player must do after a tick.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    None
+    /// The buffer is full enough: start the sound.
+    Start
+    /// The buffer ran dry: stop the sound until the next `Start`.
+    Pause
+    /// Playback is too far from live, or the timestamps jumped: throw away queued sound and wait
+    /// for the next `Start`.
+    Resync
+}
+
+/// Further behind live than the buffer plus this, playback skips forward.
+priv const MAX_LAG: i64 = 1500
+/// A clock this far past the newest media means the timestamps jumped.
+priv const MAX_LEAD: i64 = 1000
+/// Sound further than this from the clock moves the clock at once.
+priv const SNAP: i64 = 60
+
+@derive(Copy)
+priv enum State {
+    /// Waiting for media; playback will start at `from`, once known.
+    Buffering { from: Option<i64> }
+    /// Media time `media` was showing at wall time `wall`.
+    Running { media: i64, wall: i64 }
+}
+
+pub struct Pacer {
+    priv buffer: i64
+    priv state: State
+    priv audio: Option<i64>
+    priv video: Option<i64>
+    priv finished: bool
+}
+
+/// Playback stays about `buffer` ms behind the newest media.
+pub fn Pacer.new(buffer: i64) -> Pacer {
+    Pacer { buffer, state: .Buffering { from: .None }, audio: .None, video: .None, finished: false }
+}
+
+/// Records sound that arrived with timestamp `pts`.
+pub fn Pacer.audio_arrived(mut p: Pacer, pts: i64) {
+    p.audio = .Some(pts)
+    begin(mut p, pts)
+}
+
+/// Records a picture that arrived with timestamp `pts`.
+pub fn Pacer.video_arrived(mut p: Pacer, pts: i64) {
+    p.video = .Some(pts)
+    begin(mut p, pts)
+}
+
+priv fn begin(mut p: Pacer, pts: i64) {
+    if p.state is .Buffering { from: .None } { p.state = .Buffering { from: .Some(pts) } }
+}
+
+/// No more media will come, so play what is left without waiting for more.
+pub fn Pacer.finish(mut p: Pacer) { p.finished = true }
+
+/// The newest media that playback depends on. Sound leads unless it has stopped arriving.
+priv fn newest(p: Pacer) -> Option<i64> {
+    match (p.audio, p.video) {
+        (.Some(a), .Some(v)) => .Some(if a + MAX_LEAD >= v { a } else { v })
+        (.Some(a), .None) => .Some(a)
+        (.None, v) => v
+    }
+}
+
+/// Advances to wall time `now`.
+pub fn Pacer.tick(mut p: Pacer, now: i64) -> Action {
+    let .Some(latest) = newest(p) else { return .None }
+    match p.state {
+        .Buffering { from: start } => {
+            let .Some(from) = start else { return .None }
+            if latest < from - MAX_LEAD { return resync(mut p) }
+            if !p.finished && latest - from < p.buffer { return .None }
+            p.state = .Running { media: from, wall: now }
+            .Start
+        }
+        .Running { media, wall } => {
+            if p.finished { return .None }
+            let at = media + now - wall
+            let ahead = latest - at
+            if ahead < -MAX_LEAD || ahead > p.buffer + MAX_LAG { return resync(mut p) }
+            if ahead > 0 { return .None }
+            p.state = .Buffering { from: .Some(at) }
+            .Pause
+        }
+    }
+}
+
+priv fn resync(mut p: Pacer) -> Action {
+    p.state = .Buffering { from: .None }
+    p.audio = .None
+    p.video = .None
+    .Resync
+}
+
+/// The media time to show at wall time `now`, or `None` while buffering.
+pub fn Pacer.position(p: Pacer, now: i64) -> Option<i64> {
+    match p.state {
+        .Running { media, wall } => .Some(media + now - wall)
+        .Buffering { .. } => .None
+    }
+}
+
+/// Whether the clock is moving, and so whether sound should play.
+pub fn Pacer.is_running(p: Pacer) -> bool { p.state is .Running { .. } }
+
+/// Steers the clock towards `heard`, the media time the sound card is playing.
+pub fn Pacer.follow_audio(mut p: Pacer, now: i64, heard: i64) {
+    let .Some(at) = p.position(now) else { return }
+    let off = heard - at
+    let step = if off > SNAP || off < -SNAP { off } else { off / 10 }
+    p.state = .Running { media: at + step, wall: now }
+}
