@@ -3,6 +3,7 @@ namespace bloodymoq.moqt
 
 priv const FETCH_HEADER: u64 = 0x05
 pub const PADDING: u64 = 0x132b3e28
+priv const PADDING_DATAGRAM: u64 = 0x132b3e29
 
 @derive(Copy, Eq, Show)
 pub enum Status { Normal, EndOfGroup, EndOfTrack }
@@ -73,6 +74,16 @@ priv fn take_block(mut r: std.bytes.Reader) -> Option<[u8]> {
     r.take(n)
 }
 
+/// What a code for an object with no payload means.
+priv fn status_of(code: u64) -> Status fails { Violation } {
+    match code {
+        0 => .Normal
+        3 => .EndOfGroup
+        4 => .EndOfTrack
+        _ => fail broken("an unknown object status")
+    }
+}
+
 priv fn next_sent(mut o: Objects, mut r: std.bytes.Reader) -> Option<Object> fails { Violation } {
     let peek = r
     let Some(delta) = take_vi64(mut peek) else { return .None }
@@ -85,12 +96,7 @@ priv fn next_sent(mut o: Objects, mut r: std.bytes.Reader) -> Option<Object> fai
     let status: Status = .Normal
     if len == 0 {
         let Some(code) = take_vi64(mut peek) else { return .None }
-        status = match code {
-            0 => .Normal
-            3 => .EndOfGroup
-            4 => .EndOfTrack
-            _ => fail broken("an unknown object status")
-        }
+        status = status_of(code)?
         if status != .Normal && properties.len() > 0 { fail broken("properties on an object that is only a mark") }
     }
     let Some(payload) = peek.take(len) else { return .None }
@@ -166,4 +172,32 @@ priv fn next_filled(mut o: Objects, mut r: std.bytes.Reader) -> Option<Object> f
         return .Some(out)
     }
     .None
+}
+
+/// Reads a datagram, which carries one object of the track with the alias it gives. None if it is
+/// only padding.
+pub fn take_datagram(bytes: [u8]) -> Option<(u64, Object)> fails { Violation } {
+    let r = std.bytes.Reader.new(bytes)
+    let flags = need(take_vi64(mut r))?
+    if flags == PADDING_DATAGRAM { return .None }
+    // A mark cannot also say that it is the last object.
+    if flags & ~0x2f != 0 || flags & 0x22 == 0x22 { fail broken("an unknown datagram type") }
+    let alias = need(take_vi64(mut r))?
+    let group = need(take_vi64(mut r))?
+    let id = if flags & 4 != 0 { 0 } else { need(take_vi64(mut r))? }
+    if flags & 8 == 0 { let _ = need(r.u8())? }
+    let properties: Vec<Pair> = []
+    if flags & 1 != 0 {
+        let block = need(take_block(mut r))?
+        if block.len == 0 { fail broken("a datagram's properties are empty") }
+        properties = take_properties(block)?
+    }
+    let status: Status = .Normal
+    if flags & 0x20 != 0 {
+        status = status_of(need(take_vi64(mut r))?)?
+        if status != .Normal && properties.len() > 0 { fail broken("properties on an object that is only a mark") }
+        if r.remaining() > 0 { fail broken("a payload behind a status") }
+    }
+    let payload = need(r.take(r.remaining()))?.to_vec()
+    .Some((alias, Object { group, subgroup: 0, id, status, properties, payload }))
 }

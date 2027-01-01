@@ -1,0 +1,51 @@
+/// Picks the tracks to play.
+namespace bloodymoq
+
+/// Fewer lines than this make a poor picture even in characters.
+priv const ENOUGH: u64 = 160
+
+/// Places in the catalog's list, and a line about each track that cannot be played.
+@derive(Eq, Show)
+pub struct Choice { pub video: Option<u64>, pub audio: Option<u64>, pub skipped: Vec<str> }
+
+/// Why a track cannot be played, if it cannot.
+priv fn obstacle(t: CatalogTrack) -> Option<str> {
+    if t.packaging != "cmaf" && t.packaging != "loc" { return .Some("the packaging ${t.packaging}") }
+    if t.encryption_scheme is .Some(_) { return .Some("it is encrypted") }
+    let Some(codec) = t.codec else { return .Some("it names no codec") }
+    if is_video(codec) || is_audio(codec) { .None } else { .Some("the codec $codec") }
+}
+
+/// Whether height `a` is the better one: the smallest that is enough, or else the largest. Zero is
+/// not known, and worse than any.
+priv fn better(a: u64, b: u64) -> bool {
+    if b == 0 || a == 0 { return b == 0 && a > 0 }
+    if a >= ENOUGH && b >= ENOUGH { a < b } else { a > b }
+}
+
+pub fn choose(c: Catalog) -> Choice {
+    let out = Choice { video: .None, audio: .None, skipped: [] }
+    let best: u64 = 0
+    let usable: Vec<bool> = []
+    for i in 0..c.tracks.len() {
+        let why = obstacle(c.tracks[i])
+        usable.push(why is .None)
+        if why is .Some(w) {
+            out.skipped.push(printable("${c.tracks[i].name}: $w"))
+            continue
+        }
+        let height = c.tracks[i].height ?? 0
+        if is_video(c.tracks[i].codec ?? "") && (out.video is .None || better(height, best)) {
+            out.video = .Some(i)
+            best = height
+        }
+    }
+    let group: Option<u64> = if out.video is .Some(v) { c.tracks[v].render_group } else { .None }
+    for i in 0..c.tracks.len() {
+        if !usable[i] || !is_audio(c.tracks[i].codec ?? "") { continue }
+        let together = group is .Some(_) && c.tracks[i].render_group == group
+        if out.audio is .None || together { out.audio = .Some(i) }
+        if together { break }
+    }
+    out
+}

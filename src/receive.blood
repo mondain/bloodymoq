@@ -1,0 +1,155 @@
+/// Takes in a broadcast's chosen tracks without playing them, and says how well they came.
+namespace bloodymoq
+
+/// A track that brings nothing for longer than this has stopped, in milliseconds.
+priv const SILENCE: u64 = 3000
+
+priv struct Receiving {
+    /// Its number in the session.
+    id: u64
+    name: str
+    unpacker: Unpacker
+    tally: Tally
+    /// The first and the last arrival.
+    from: Option<u64>
+    to: u64
+    frames: u64
+    starts: u64
+    unreadable: u64
+    cut: u64
+    unfinished: u64
+    over: bool
+}
+
+pub struct Receiver {
+    priv tracks: Vec<Receiving>
+    /// The catalog's number in the session, for updates to it.
+    priv catalog: u64
+    /// What the user should hear about, in order.
+    pub notes: Vec<str>
+}
+
+pub fn Receiver.new(catalog: u64) -> Receiver { Receiver { tracks: [], catalog, notes: [] } }
+
+/// Expects track `i` of the catalog under the number `id`. False, with a note, if it cannot be read.
+pub fn Receiver.add(mut r: Receiver, c: Catalog, i: u64, id: u64) -> bool requires i < c.tracks.len() {
+    let name = printable(c.tracks[i].name)
+    let unpacker = Unpacker.new(c, c.tracks[i]) catch {
+        MediaError { why } => {
+            r.notes.push("$name: $why")
+            return false
+        }
+    }
+    r.tracks.push(Receiving { id, name, unpacker, tally: Tally.new(), from: .None, to: 0, frames: 0, starts: 0, unreadable: 0, cut: 0, unfinished: 0, over: false })
+    true
+}
+
+priv fn Receiver.index(r: Receiver, id: u64) -> Option<u64> {
+    for i in 0..r.tracks.len() { if r.tracks[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Receiver.end(mut r: Receiver, i: u64, why: str) {
+    if r.tracks[i].over { return }
+    r.tracks[i].over = true
+    r.notes.push("${r.tracks[i].name}: $why")
+}
+
+/// Takes what happened in the session at `now`, in milliseconds.
+pub fn Receiver.take(mut r: Receiver, e: bloodymoq.moqt.Event, now: u64) {
+    match e {
+        .Object { track, object } if track == r.catalog => r.update(object)
+        .Object { track, object } => if r.index(track) is .Some(i) { r.arrive(i, object, now) }
+        .Subscribed { track, properties, .. } => if r.index(track) is .Some(i) { r.tracks[i].unpacker.learn(properties) }
+        .Cut { track, .. } => if r.index(track) is .Some(i) { r.tracks[i].cut += 1 }
+        .Done { track, code, reason } => if r.index(track) is .Some(i) { r.end(i, with_reason("it ended (code $code)", reason)) }
+        .Refused { track, code, reason } => if r.index(track) is .Some(i) { r.end(i, with_reason("the server refused it (code $code)", reason)) }
+        .Ready | .Leaving { .. } => {}
+    }
+}
+
+priv fn Receiver.arrive(mut r: Receiver, i: u64, o: bloodymoq.moqt.Object, now: u64) {
+    if !r.tracks[i].tally.add(o) || o.status != .Normal { return }
+    if r.tracks[i].from is .None { r.tracks[i].from = .Some(now) }
+    r.tracks[i].to = now
+    let list = r.tracks[i].unpacker.unpack(o) catch {
+        MediaError { why } => {
+            if r.tracks[i].unreadable == 0 { r.notes.push("${r.tracks[i].name}: $why") }
+            r.tracks[i].unreadable += 1
+            return
+        }
+    }
+    r.tracks[i].tally.timed(list[0].pts, now.to_i64())
+    for s in list {
+        r.tracks[i].frames += 1
+        if s.key { r.tracks[i].starts += 1 }
+    }
+}
+
+/// A newer catalog ends the tracks that it leaves out. Nothing else in it matters here.
+priv fn Receiver.update(mut r: Receiver, o: bloodymoq.moqt.Object) {
+    if o.id != 0 || o.status != .Normal { return }
+    let c = Catalog.read(o.payload, []) catch { _ => return }
+    for i in 0..r.tracks.len() {
+        let there = false
+        for t in c.tracks { if printable(t.name) == r.tracks[i].name { there = true } }
+        if !there { r.end(i, "the broadcast no longer has it") }
+    }
+}
+
+/// Takes which of a track's groups have not all come. The two newest may well be on their way.
+pub fn Receiver.settle(mut r: Receiver, id: u64, groups: [u64]) {
+    let Some(i) = r.index(id) else { return }
+    r.tracks[i].unfinished = 0
+    for g in groups { if g < r.tracks[i].tally.newest.saturating_sub(1) { r.tracks[i].unfinished += 1 } }
+}
+
+/// The session's numbers for the tracks.
+pub fn Receiver.numbers(r: Receiver) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for t in r.tracks { out.push(t.id) }
+    out
+}
+
+/// Whether no track will bring anything more.
+pub fn Receiver.is_over(r: Receiver) -> bool {
+    for t in r.tracks { if !t.over { return false } }
+    true
+}
+
+/// For how long before `now` a track that should go on brought nothing, if that is too long.
+priv fn silent(t: Receiving, now: u64) -> Option<u64> {
+    let Some(from) = t.from else { return .None }
+    let quiet = now.saturating_sub(std.num.max<u64>(from, t.to))
+    if t.over || quiet <= SILENCE { .None } else { .Some(quiet) }
+}
+
+/// Whether every track came and was still coming at `now`, and nothing of it is missing or unreadable.
+pub fn Receiver.is_whole(r: Receiver, now: u64) -> bool {
+    for t in r.tracks { if silent(t, now) is .Some(_) || t.frames == 0 || t.unreadable > 0 || t.cut > 0 || t.unfinished > 0 || t.tally.missing() != (Missing { objects: 0, groups: 0 }) { return false } }
+    r.tracks.len() > 0
+}
+
+/// `n / d`, rounded to one decimal.
+priv fn tenths(n: u64, d: u64) -> str requires d > 0 {
+    let t = (n * 10 + d / 2) / d
+    "${t / 10}.${t % 10}"
+}
+
+priv fn lateness(t: Tally, percent: u64) -> str requires percent <= 100 {
+    let ms = t.late(percent)
+    if ms >= LATEST.to_u64() { "10 s or more" } else { "$ms ms" }
+}
+
+/// Two lines for each track, as of `now`.
+pub fn Receiver.report(r: Receiver, now: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in r.tracks {
+        let took = std.num.max<u64>(t.to - (t.from ?? t.to), 1)
+        let m = t.tally.missing()
+        let quiet = if silent(t, now) is .Some(q) { "; nothing came for the last ${tenths(q, 1000)} s" } else { "" }
+        out.push("${t.name}: ${t.tally.objects} objects in ${t.tally.groups} groups, ${tenths(t.tally.bytes, 1_000_000)} MB, ${tenths(t.tally.objects.saturating_sub(1) * 1000, took)} a second; ${m.objects} objects and ${m.groups} groups missing, ${t.unfinished} groups unfinished, ${t.tally.repeats} twice, ${t.unreadable} unreadable, ${t.cut} streams cut short")
+        out.push("   ${t.frames} frames, ${t.starts} to start from; ${lateness(t.tally, 50)} late half the time, ${lateness(t.tally, 99)} 99% of the time, ${lateness(t.tally, 100)} at worst$quiet")
+    }
+    out
+}

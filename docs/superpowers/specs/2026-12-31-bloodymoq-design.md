@@ -1,6 +1,6 @@
 # bloodymoq: a Media over QUIC player in Blood
 
-Status: approved 2026-12-31. Milestone 1 works, tested against the Red5 relay on that date: the program lists a broadcast's tracks and exits. Milestone 2 is next, after `bloodyquic` milestone 3.
+Status: approved 2026-12-31. Milestones 1 and 2 work, tested against the Red5 relay on that date: the program lists a broadcast's tracks, or receives them and reports. Ten minutes each of CMAF and LOC came whole, 92,235 objects, none more than 36 ms later than the quickest. Milestone 3 is next.
 
 ## Intent
 
@@ -51,7 +51,9 @@ Publishing, other drafts, DRM, seeking and replay, LOCMAF, switching between qua
 | `data` | Subgroup streams, fetch streams, object datagrams, padding streams |
 | `session` | Streams in, objects out; owns request IDs and track aliases |
 | `catalog` | MSF JSON: tracks, packaging, codec, init data |
-| `loc`, `cmaf` | One object in, timed samples out |
+| `choose` | Picks the video and audio tracks, and says why others cannot be played |
+| `unpack`, `cmaf` | One object in, timed samples out. `unpack` reads LOC itself |
+| `tally`, `receive` | Count what came, what is missing and how late it was, without playing it |
 | `timeline` | Orders objects across streams, drops what is too late |
 | `ascii` | A luma plane in, characters out |
 | `codec`, `pacer`, `speaker` | From `bloodyvid` |
@@ -60,9 +62,9 @@ Publishing, other drafts, DRM, seeking and replay, LOCMAF, switching between qua
 
 ### Session
 
-1. Connect with ALPN `moqt-22`. Open a unidirectional control stream and send SETUP with AUTHORITY, and PATH when the URL has one. The port defaults to 443, as the draft says.
+1. Connect with ALPN `moqt-22`, and wait until the handshake is confirmed before sending anything of MOQT. QUIC allows speaking one round trip sooner, but when such early data overtakes the end of the handshake the Red5 relay acknowledges it, never acts on it, and stops serving everyone for about 10 s (seen 2026-12-31). Open a unidirectional control stream and send SETUP with AUTHORITY, and PATH when the URL has one. The port defaults to 443, as the draft says.
 2. Accept the server's control stream. A missing or closed control stream is an error.
-3. SUBSCRIBE to the track `catalog` in the given namespace, on its own bidirectional stream: LOCATION_FILTER type 5 (Next Object) plus FILL_PARAMETERS whose filter is type 1 with StartGroup 1. That delivers the current catalog group at once, then updates. In draft 22 this takes the place of the Joining FETCH that MSF describes. The Red5 relay does not open a fill stream: it sends the catalog group it holds as an ordinary subgroup, and may send PUBLISH_DONE before it, so the player listens for 2 s more after PUBLISH_DONE.
+3. SUBSCRIBE to the track `catalog` in the given namespace, on its own bidirectional stream: LOCATION_FILTER type 5 (Next Object) plus FILL_PARAMETERS whose filter is type 1 with StartGroup 1. That delivers the current catalog group at once, then updates. In draft 22 this takes the place of the Joining FETCH that MSF describes. The Red5 relay does not open a fill stream: it sends the catalog group it holds as an ordinary subgroup, and may send PUBLISH_DONE before it, so the player listens for 2 s more after PUBLISH_DONE. When a publisher vanishes without withdrawing its broadcast, the relay said nothing for the 12 s we watched, so silence must count as an end too.
 4. SUBSCRIBE to the chosen tracks with LOCATION_FILTER type 1, StartGroup 0: the next group. Video then always starts on a keyframe, at the cost of waiting up to one group.
 5. On quit, cancel the request streams and close the session with NO_ERROR.
 
@@ -97,6 +99,7 @@ Objects can arrive before the SUBSCRIBE_OK that names their alias, so unknown al
 
 | Option | Effect |
 |---|---|
+| `-r`, `--receive SECONDS` | Receive the chosen tracks without playing them, then report. Exit 0 only if they came whole |
 | `-b`, `--buffer MS` | How far to stay behind live (default 300) |
 | `-m`, `--mute` | Start muted |
 | `-w`, `--waveform` | Draw the sound and do not open the speaker |

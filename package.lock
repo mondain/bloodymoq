@@ -3,10 +3,10 @@ Lock {
     LockedDep {
       name: "bloodyquic"
       url: "file:///media/mondain/terrorbyte/workspace/github/bloodyquic"
-      version: "0.1.1"
-      ref: "refs/tags/v0.1.1"
-      commit: "834fac1437c75b73631208dd374804aa6adcf670"
-      hash: "blake3:eec7aa3144374971416d1941ed2d2520e33b3f27c3070e7fc0a2891221e5d892"
+      version: "0.2.0"
+      ref: "refs/tags/v0.2.0"
+      commit: "8d69cc9c40499d44fe8d66ce431dc3a7050d0b5d"
+      hash: "blake3:392ea906541896e71b47958dda55ca685da36110892a3d76bf02e8e5462634bc"
       deps: ["tls"]
       caps: [.Clock, .Fs, .Net]
     }

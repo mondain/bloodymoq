@@ -1,11 +1,13 @@
 /// The command line.
 namespace bloodymoq
 
-@cli.Command(name: "bloodymoq", about: "List the tracks of a Media over QUIC broadcast.")
+@cli.Command(name: "bloodymoq", about: "List the tracks of a Media over QUIC broadcast, or see how well they arrive.")
 @derive(cli.Command)
 pub struct Args {
     @cli.Command(help: "Accept any certificate, for a test server")
     insecure_skip_verify: bool,
+    @cli.Command(short: "r", default: "0", value_name: "SECONDS", help: "Receive the picture and sound for this long without playing them, then report")
+    receive: u64,
     @cli.Command(positional: true, help: "moqt://host[:port][/path]")
     url: str,
     @cli.Command(positional: true, help: "Its namespace, like live/stream1")
@@ -16,6 +18,9 @@ pub struct Args {
 priv const PATIENCE: u64 = 10_000_000_000
 /// How long objects may still be on their way after the server has announced the end.
 priv const STRAGGLING: u64 = 2_000_000_000
+/// A day.
+priv const MAX_SECONDS: u64 = 86_400
+priv const SECOND: u64 = 1_000_000_000
 priv const DOES_NOT_EXIST: u64 = 0x10
 /// The property that says how an object, or a whole track, is compressed (MSF section 12.1).
 priv const COMPRESSION: u64 = 0x78
@@ -24,17 +29,29 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.TlsR
     let args = cli.parse<Args>(std.os.args()) catch { u => return cli.report(u) }
     let url = Url.parse(args.url) catch { e => return complain(explain(e)) }
     let Some(home) = bloodymoq.moqt.split_namespace(args.broadcast) else { return complain("the broadcast must be like live/stream1") }
-    match list(url, home, !args.insecure_skip_verify) {
+    if args.receive > MAX_SECONDS { return complain("--receive takes at most $MAX_SECONDS seconds") }
+    let (link, e) = dial(url, !args.insecure_skip_verify) catch { NoDial { why } => return complain(why) }
+    let _ = e.session.subscribe(home, "catalog", .Current)
+    let result = match wait(mut link, mut e, home, std.sys.Clock.now() + PATIENCE) {
+        .Found { catalog } if args.receive > 0 => receive(mut link, mut e, catalog, args.receive)
         .Found { catalog } => {
-            let lines = std.bytes.Bytes.new()
-            for t in catalog.tracks { lines.push_str("${t.describe()}\n") }
-            let _ = try std.sys.Stdio.write_out(lines)
-            if catalog.tracks.len() == 0 { std.sys.Stdio.eprintln("the broadcast has no tracks") }
+            print_tracks(catalog)
             0
         }
         .Failed { why } | .Ending { why } => complain(why)
         .Nothing => complain("no catalog came in time. Is anything being published as ${args.broadcast}?")
     }
+    e.quic.close(0, "", std.sys.Clock.now())
+    link.flush(mut e.quic)
+    link.shut()
+    result
+}
+
+priv fn print_tracks(catalog: Catalog) needs { std.sys.Stdio } {
+    let lines = std.bytes.Bytes.new()
+    for t in catalog.tracks { lines.push_str("${t.describe()}\n") }
+    let _ = try std.sys.Stdio.write_out(lines)
+    if catalog.tracks.len() == 0 { std.sys.Stdio.eprintln("the broadcast has no tracks") }
 }
 
 priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
@@ -93,30 +110,28 @@ priv fn why_ended(e: bloodyquic.Ending) -> str {
         .ByPeer { code, reason, .. } => with_reason("the server closed the connection (code $code)", reason)
         .Broken { why, .. } => "the connection failed: ${printable(why)}"
         .Silence => "the server does not answer"
+        .Forgotten => "the server no longer knows us"
         .NoSharedVersion => "the server does not speak QUIC version 1"
     }
 }
 
-/// Connects, and waits for the catalog.
-priv fn list(url: Url, home: [str], verify: bool) -> Outcome needs { std.sys.Fs, std.sys.TlsRoots, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let roots = if verify { tls.TrustStore.system() catch { _ => return .Failed { why: "cannot read the system's certificates" } } } else { tls.TrustStore.new() }
-    let entropy = std.sys.Random.bytes(bloodyquic.ENTROPY_LEN) catch { e => return .Failed { why: "no random numbers: ${e}" } }
+/// Why we could not even start to connect.
+priv struct NoDial { why: str }
+
+/// Starts connecting to the server.
+priv fn dial(url: Url, verify: bool) -> (bloodyquic.Link, Exchange) needs { std.sys.TlsRoots, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { NoDial } {
+    let roots = if verify { tls.TrustStore.system() catch { _ => fail NoDial { why: "cannot read the system's certificates" } } } else { tls.TrustStore.new() }
+    let entropy = std.sys.Random.bytes(bloodyquic.ENTROPY_LEN) catch { e => fail NoDial { why: "no random numbers: ${e}" } }
     let config = bloodyquic.Config { name: url.host.clone(), alpn: [ALPN.clone()], roots, wall: std.sys.Clock.wall(), verify }
     let link = bloodyquic.Link.open(url.host, url.port) catch {
-        bloodyquic.LinkError.NoAddress => return .Failed { why: "${url.host} has no address we can reach" }
-        bloodyquic.LinkError.Io { error } => return .Failed { why: "cannot open a socket: ${error}" }
+        bloodyquic.LinkError.NoAddress => fail NoDial { why: "${url.host} has no address we can reach" }
+        bloodyquic.LinkError.Io { error } => fail NoDial { why: "cannot open a socket: ${error}" }
     }
-    let start = std.sys.Clock.now()
     let session = bloodymoq.moqt.Session.new(url.authority, url.path)
-    let _ = session.subscribe(home, "catalog", .Current)
-    let e = Exchange.new(bloodyquic.Connection.connect(move config, start, entropy), move session)
-    let found = wait(mut link, mut e, home, start + PATIENCE)
-    e.quic.close(0, "", std.sys.Clock.now())
-    link.flush(mut e.quic)
-    link.shut()
-    found
+    (move link, Exchange.new(bloodyquic.Connection.connect(move config, std.sys.Clock.now(), entropy), move session))
 }
 
+/// Waits for the catalog.
 priv fn wait(mut link: bloodyquic.Link, mut e: Exchange, home: [str], patience: u64) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let until = patience
     let last: Outcome = .Nothing
@@ -139,4 +154,44 @@ priv fn wait(mut link: bloodyquic.Link, mut e: Exchange, home: [str], patience: 
     }
     if !e.quic.is_confirmed() { return .Failed { why: why_ended(.Silence) } }
     last
+}
+
+/// Takes in the chosen tracks for a while and prints how well they came. Zero if they came whole.
+priv fn receive(mut link: bloodyquic.Link, mut e: Exchange, catalog: Catalog, seconds: u64) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let choice = choose(catalog)
+    for line in choice.skipped { std.sys.Stdio.eprintln("skipped $line") }
+    let r = Receiver.new(0)
+    for wanted in [choice.video, choice.audio] {
+        let Some(i) = wanted else { continue }
+        if r.add(catalog, i, e.session.next_number()) {
+            let _ = e.session.subscribe(catalog.namespace_of(catalog.tracks[i]), catalog.tracks[i].name, .NextGroup)
+            std.sys.Stdio.eprintln("receiving ${catalog.tracks[i].describe()}")
+        }
+    }
+    let until = std.sys.Clock.now() + seconds * SECOND
+    let trouble: Option<str> = if r.is_over() { .Some("there is nothing to receive") } else { .None }
+    let told: u64 = 0
+    while trouble is .None && std.sys.Clock.now() < until {
+        link.turn(mut e.quic, std.num.min<u64>(until, e.session.deadline() ?? until)) catch { err => trouble = .Some("the network failed: ${err}") }
+        e.pass(std.sys.Clock.now())
+        let now = std.sys.Clock.now()
+        while e.session.next_event() is .Some(event) {
+            if event is .Leaving { .. } { std.sys.Stdio.eprintln("the server will shut down soon") }
+            r.take(event, now / 1_000_000)
+        }
+        while told < r.notes.len() {
+            std.sys.Stdio.eprintln(r.notes[told])
+            told += 1
+            // What is on its way may still come.
+            if r.is_over() { until = std.num.min<u64>(until, now + STRAGGLING) }
+        }
+        if e.session.failure() is .Some(v) { trouble = .Some("the server broke a rule: ${v.why}") } else if e.ended is .Some(why) { trouble = .Some(why_ended(why)) }
+    }
+    for id in r.numbers() { r.settle(id, e.session.unfinished(id)) }
+    let lines = std.bytes.Bytes.new()
+    let now = std.sys.Clock.now() / 1_000_000
+    for line in r.report(now) { lines.push_str("$line\n") }
+    let _ = try std.sys.Stdio.write_out(lines)
+    if trouble is .Some(why) { return complain(why) }
+    if r.is_whole(now) { 0 } else { 1 }
 }

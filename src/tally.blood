@@ -1,0 +1,125 @@
+/// Counts what arrives on a track: what is missing, what came twice, and how late it was.
+namespace bloodymoq
+
+/// Groups still open to late arrivals. Sound may have a group for every frame.
+priv const MAX_GROUPS: u64 = 256
+priv const PRIOR_GROUPS: u64 = 0x3c
+priv const PRIOR_OBJECTS: u64 = 0x3e
+/// The lateness that is told apart, in milliseconds around the first arrival's.
+priv const EARLIEST: i64 = -2000
+priv const LATEST: i64 = 10_000
+
+priv struct Group {
+    id: u64
+    /// The objects that came, and those that will never exist.
+    known: bloodyquic.RangeSet
+    /// One more than the last object there is known to be.
+    size: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Missing { pub objects: u64, pub groups: u64 }
+
+pub struct Tally {
+    pub objects: u64
+    pub bytes: u64
+    pub repeats: u64
+    /// How many groups something came of.
+    pub groups: u64
+    /// Lowest number first.
+    priv open: Vec<Group>
+    /// The first and the newest group, and those between that will never exist.
+    priv first: u64
+    priv newest: u64
+    priv skipped: u64
+    /// Objects that the groups we have forgotten lacked.
+    priv lost: u64
+    /// How many arrivals had each lateness, and the first one's distance from its timestamp.
+    priv late: Vec<u32>
+    priv base: Option<i64>
+}
+
+pub fn Tally.new() -> Tally {
+    Tally {
+        objects: 0, bytes: 0, repeats: 0, groups: 0, open: [], first: 0, newest: 0, skipped: 0, lost: 0,
+        late: std.Vec.filled<u32>((LATEST - EARLIEST + 1).to_u64(), 0), base: .None,
+    }
+}
+
+priv fn holes(g: Group) -> u64 {
+    let have: u64 = 0
+    for r in g.known.newest_first() { have += r.high - r.low + 1 }
+    g.size.saturating_sub(have)
+}
+
+/// Counts an object, or the mark that ends a group. False if it came before, or is so late that
+/// nobody can tell.
+pub fn Tally.add(mut t: Tally, o: bloodymoq.moqt.Object) -> bool {
+    // No track gets this far.
+    if o.group > bloodyquic.MAX_VARINT || o.id > bloodyquic.MAX_VARINT { return false }
+    let i = t.open.len()
+    while i > 0 && t.open[i - 1].id > o.group { i -= 1 }
+    if i == 0 || t.open[i - 1].id != o.group {
+        if i == 0 && t.open.len() >= MAX_GROUPS { return false }
+        t.open.insert(i, Group { id: o.group, known: bloodyquic.RangeSet.new(), size: 0 }) catch { _ => return false }
+        let gap = bloodymoq.moqt.number(o.properties, PRIOR_GROUPS) ?? 0
+        if gap <= o.group { t.skipped = t.skipped.saturating_add(gap) }
+        t.first = if t.groups == 0 { o.group } else { std.num.min<u64>(t.first, o.group) }
+        t.newest = std.num.max<u64>(t.newest, o.group)
+        t.groups += 1
+        i += 1
+    }
+    let g = i - 1
+    if o.status != .Normal {
+        t.open[g].size = std.num.max<u64>(t.open[g].size, o.id)
+    } else {
+        if t.open[g].known.contains(o.id) {
+            t.repeats += 1
+            return false
+        }
+        t.objects += 1
+        t.bytes += o.payload.len()
+        t.open[g].known.insert(o.id, o.id)
+        t.open[g].size = std.num.max<u64>(t.open[g].size, o.id + 1)
+        let gap = bloodymoq.moqt.number(o.properties, PRIOR_OBJECTS) ?? 0
+        if gap > 0 && gap <= o.id { t.open[g].known.insert(o.id - gap, o.id - 1) }
+    }
+    if t.open.len() > MAX_GROUPS {
+        t.lost += holes(t.open[0])
+        let _ = try t.open.remove(0)
+    }
+    true
+}
+
+/// What did not come, leaving out the newest group, which may still be on its way.
+pub fn Tally.missing(t: Tally) -> Missing {
+    let objects = t.lost
+    for i in 1..t.open.len() { objects += holes(t.open[i - 1]) }
+    let groups = if t.groups == 0 { 0 } else { (t.newest - t.first + 1).saturating_sub(t.groups).saturating_sub(t.skipped) }
+    Missing { objects, groups }
+}
+
+/// Notes that a frame for `pts` came at `now`, both in milliseconds by any two clocks.
+pub fn Tally.timed(mut t: Tally, pts: i64, now: i64) {
+    let apart = now - pts
+    let base = t.base ?? apart
+    t.base = .Some(base)
+    let i = (std.num.clamp<i64>(apart - base, EARLIEST, LATEST) - EARLIEST).to_u64()
+    t.late[i] += 1
+}
+
+/// How much later than the quickest the given percentage of frames came, in milliseconds, at most.
+pub fn Tally.late(t: Tally, percent: u64) -> u64 requires percent <= 100 {
+    let all: u64 = 0
+    for n in t.late { all += n.to_u64() }
+    let wanted = (all * percent + 99) / 100
+    let quickest: Option<u64> = .None
+    let seen: u64 = 0
+    for i in 0..t.late.len() {
+        if t.late[i] == 0 { continue }
+        if quickest is .None { quickest = .Some(i) }
+        seen += t.late[i].to_u64()
+        if seen >= wanted { return i - (quickest ?? i) }
+    }
+    0
+}

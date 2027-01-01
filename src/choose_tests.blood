@@ -1,0 +1,31 @@
+namespace bloodymoq
+
+fn chosen(tracks: str) -> Choice {
+    let c = try Catalog.read("{\"version\":\"1\",\"tracks\":[$tracks]}", ["live"])
+    let Ok(c) = c else { assert false; return Choice { video: .None, audio: .None, skipped: [] } }
+    choose(c)
+}
+
+fn video(name: str, height: u64, more: str) -> str { "{\"name\":\"$name\",\"packaging\":\"loc\",\"codec\":\"avc1.64001E\",\"height\":$height$more}" }
+fn audio(name: str, more: str) -> str { "{\"name\":\"$name\",\"packaging\":\"cmaf\",\"codec\":\"mp4a.40.2\"$more}" }
+
+test "the smallest picture that is large enough is chosen" {
+    assert chosen("${video("a", 720, "")},${video("b", 90, "")},${video("c", 180, "")},${video("d", 360, "")}").video == .Some(2)
+    assert chosen("${video("a", 90, "")},${video("b", 120, "")}").video == .Some(1)
+    // One that does not say comes last.
+    assert chosen("{\"name\":\"x\",\"packaging\":\"loc\",\"codec\":\"avc3.64001E\"},${video("b", 1080, "")}").video == .Some(1)
+    assert chosen("{\"name\":\"x\",\"packaging\":\"loc\",\"codec\":\"avc3.64001E\"}").video == .Some(0)
+}
+
+test "the sound is the one that goes with the picture" {
+    let group = ",\"renderGroup\":2"
+    assert chosen("${audio("a", "")},${audio("b", group)},${video("v", 360, group)}").audio == .Some(1)
+    assert chosen("${audio("a", "")},${audio("b", "")},${video("v", 360, group)}").audio == .Some(0)
+    assert chosen(audio("a", "")) == Choice { video: .None, audio: .Some(0), skipped: [] }
+}
+
+test "what cannot be played is said" {
+    let c = chosen("{\"name\":\"o\",\"packaging\":\"loc\",\"codec\":\"opus\"},{\"name\":\"t\",\"packaging\":\"eventtimeline\"},${audio("s", ",\"encryptionScheme\":\"cbcs\"")},{\"name\":\"n\",\"packaging\":\"loc\"}")
+    assert c.video is .None && c.audio is .None
+    assert c.skipped == ["o: the codec opus", "t: the packaging eventtimeline", "s: it is encrypted", "n: it names no codec"]
+}

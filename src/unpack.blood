@@ -1,0 +1,74 @@
+/// Turns a track's objects into frames, whether they are CMAF or LOC (LOC draft 05 section 2).
+namespace bloodymoq
+
+priv const TIMESCALE: u64 = 0x08
+priv const FRAME_MARKING: u64 = 0x09
+priv const TIMESTAMP: u64 = 0x10
+priv const VIDEO_CONFIG: u64 = 0x0d
+priv const AUDIO_CONFIG: u64 = 0x0f
+/// The bit of a frame marking that says the frame stands alone (RFC 9626).
+priv const INDEPENDENT: u8 = 0x20
+
+pub struct Unpacker {
+    pub video: bool
+    /// What the decoder needs first. It may come only with the first frame, and may change.
+    pub config: Vec<u8>
+    /// For CMAF.
+    priv init: Option<Init>
+    /// For LOC: ticks per second, unless a frame says otherwise.
+    priv scale: u64
+}
+
+pub fn is_video(codec: str) -> bool { codec.starts_with("avc1.") || codec.starts_with("avc3.") }
+pub fn is_audio(codec: str) -> bool { codec == "mp4a.40.2" }
+
+/// The init data that the catalog itself holds for a track.
+priv fn inline_init(c: Catalog, t: CatalogTrack) -> Option<Vec<u8>> fails { MediaError } {
+    let Some(wanted) = t.init_ref else { return .None }
+    for i in c.init_data_list {
+        if i.id != wanted || i.kind != "inline" { continue }
+        return .Some(std.enc.base64_decode_vec(i.data, std.enc.Base64.Standard) catch { _ => fail bad("its init data is not base64") })
+    }
+    .None
+}
+
+/// For one of a catalog's tracks that `choose` would take.
+pub fn Unpacker.new(c: Catalog, t: CatalogTrack) -> Unpacker fails { MediaError } {
+    let video = is_video(t.codec ?? "")
+    // Without a timescale, LOC counts the microseconds since 1970.
+    let u = Unpacker { video, config: [], init: .None, scale: 1_000_000 }
+    let given = inline_init(c, t)?
+    if t.packaging != "cmaf" {
+        u.config = given ?? []
+        return u
+    }
+    let Some(segment) = given else { fail bad("its init data is not in the catalog") }
+    let init = Init.read(segment)?
+    if init.video != video { fail bad(if init.video { "its init data is for a picture" } else { "its init data is for sound" }) }
+    u.config = init.config.clone()
+    u.init = .Some(move init)
+    u
+}
+
+/// Takes what the server said about the whole track.
+pub fn Unpacker.learn(mut u: Unpacker, properties: [bloodymoq.moqt.Pair]) {
+    if u.init is .Some(_) { return }
+    if bloodymoq.moqt.number(properties, TIMESCALE) is .Some(s) { u.scale = s }
+    if bloodymoq.moqt.blob(properties, if u.video { VIDEO_CONFIG } else { AUDIO_CONFIG }) is .Some(c) { u.config = c }
+}
+
+/// The frames in an object.
+pub fn Unpacker.unpack(mut u: Unpacker, o: bloodymoq.moqt.Object) -> Vec<Sample> fails { MediaError } {
+    if u.init is .Some(i) { return i.samples(o.payload)? }
+    let scale = bloodymoq.moqt.number(o.properties, TIMESCALE) ?? u.scale
+    let Some(at) = bloodymoq.moqt.number(o.properties, TIMESTAMP) else { fail bad("a frame does not say when it is") }
+    if scale == 0 || scale > MAX_TIME || at > MAX_TIME { fail bad("its time is out of range") }
+    if o.payload.len() == 0 { fail bad("a frame is empty") }
+    if bloodymoq.moqt.blob(o.properties, if u.video { VIDEO_CONFIG } else { AUDIO_CONFIG }) is .Some(c) { u.config = c }
+    let key = !u.video || match bloodymoq.moqt.blob(o.properties, FRAME_MARKING) {
+        .Some(m) if m.len() > 0 => m[0] & INDEPENDENT != 0
+        // A group starts with a frame that stands alone.
+        _ => o.id == 0
+    }
+    [Sample { pts: to_ms(at.to_i64(), scale), key, bytes: o.payload.clone() }]
+}

@@ -24,6 +24,8 @@ pub enum Event {
     Subscribed { track: u64, largest: Option<Location>, properties: Vec<Pair> }
     Refused { track: u64, code: u64, reason: str }
     Object { track: u64, object: Object }
+    /// The server gave up on a stream of this group, so some of its objects will not come.
+    Cut { track: u64, group: u64 }
     /// There will be no new objects, though some may still be on their way.
     Done { track: u64, code: u64, reason: str }
     /// The server will close soon, and suggests another place unless `uri` is empty.
@@ -66,11 +68,15 @@ priv struct Arriving {
     ended: bool
 }
 
+/// An object from a datagram that no track has claimed yet.
+priv struct Early { alias: u64, object: Object, since: u64 }
+
 pub struct Session {
     priv commands: std.VecDeque<Command>
     priv events: std.VecDeque<Event>
     priv tracks: Vec<Track>
     priv arriving: Vec<Arriving>
+    priv early: Vec<Early>
     priv next_request: u64
     /// Our control stream.
     priv ours: Option<u64>
@@ -85,7 +91,7 @@ pub fn Session.new(authority: str, path: str) -> Session {
     let s = Session {
         commands: std.VecDeque.new<Command>(),
         events: std.VecDeque.new<Event>(),
-        tracks: [], arriving: [], next_request: 0, ours: .None, ready: false, leaving: false, failure: .None,
+        tracks: [], arriving: [], early: [], next_request: 0, ours: .None, ready: false, leaving: false, failure: .None,
     }
     let bytes = std.bytes.Bytes.new()
     put_setup(mut bytes, authority, path)
@@ -99,6 +105,16 @@ pub fn Session.next_event(mut s: Session) -> Option<Event> { s.events.pop_front(
 pub fn Session.failure(s: Session) -> Option<Violation> { s.failure.clone() }
 /// How many of the server's streams are not over, the control stream and replies included.
 pub fn Session.streams(s: Session) -> u64 { s.arriving.len() }
+
+/// The groups of a track that a stream is still open for.
+pub fn Session.unfinished(s: Session, track: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for a in s.arriving { if a.objects is .Some(o) && owner_of(s, a) == .Some(track) { out.push(o.group) } }
+    out
+}
+
+/// The number that the next `subscribe` will give.
+pub fn Session.next_number(s: Session) -> u64 { s.next_request }
 
 /// Asks for a track, and returns the number it goes by.
 pub fn Session.subscribe(mut s: Session, namespace_: [str], name: str, start: Start) -> u64 {
@@ -123,6 +139,7 @@ pub fn Session.opened(mut s: Session, request: Option<u64>, id: u64) {
 priv fn fail_with(mut s: Session, v: Violation) {
     s.failure = .Some(v.clone())
     s.arriving.clear()
+    s.early.clear()
     s.commands.push_back(Command.Close { code: v.code, why: v.why.clone() })
 }
 
@@ -159,12 +176,34 @@ pub fn Session.arrive(mut s: Session, id: u64, bytes: [u8], last: bool, now: u64
     } catch { v => fail_with(mut s, v) }
 }
 
+/// Takes one datagram.
+pub fn Session.datagram(mut s: Session, bytes: [u8], now: u64) {
+    if s.failure is .Some(_) { return }
+    let taken = take_datagram(bytes) catch {
+        v => {
+            fail_with(mut s, v)
+            return
+        }
+    }
+    let Some((alias, object)) = taken else { return }
+    for t in s.tracks {
+        if t.alias == .Some(alias) {
+            s.events.push_back(Event.Object { track: t.id, object })
+            return
+        }
+    }
+    if waiting(s) + object.payload.len() <= MAX_WAITING { s.early.push(Early { alias, object, since: now }) }
+}
+
 /// The server gave up on sending on a stream.
 pub fn Session.reset(mut s: Session, id: u64, code: u64) {
     if s.failure is .Some(_) { return }
     if find_stream(s, id) is .Some(i) && s.arriving[i].kind == .Control {
         fail_with(mut s, broken("the server reset its control stream"))
         return
+    }
+    if find_stream(s, id) is .Some(i) && owner_of(s, s.arriving[i]) is .Some(track) && s.arriving[i].objects is .Some(o) {
+        s.events.push_back(Event.Cut { track, group: o.group })
     }
     forget(mut s, id)
     if track_on(s, id) is .Some(t) { finish(mut s, t, code, "the server cancelled it") }
@@ -184,6 +223,8 @@ pub fn Session.deadline(s: Session) -> Option<u64> {
         if first is .Some(f) && f <= t { continue }
         first = .Some(t)
     }
+    // The oldest is first.
+    if s.early.len() > 0 { first = .Some(std.num.min<u64>(first ?? u64.MAX, s.early[0].since + MAX_WAIT)) }
     first
 }
 
@@ -192,6 +233,9 @@ pub fn Session.tick(mut s: Session, now: u64) {
     let late: Vec<u64> = []
     for a in s.arriving { if a.kind == .Data && owner_of(s, a) is .None && now >= a.since + MAX_WAIT { late.push(a.id) } }
     for id in late { give_up(mut s, id) }
+    if s.early.len() == 0 || now < s.early[0].since + MAX_WAIT { return }
+    let all = std.mem.take(mut s.early)
+    for e in move all { if now < e.since + MAX_WAIT { s.early.push(move e) } }
 }
 
 /// The track whose request is on this stream.
@@ -207,15 +251,19 @@ priv fn owner_of(s: Session, a: Arriving) -> Option<u64> {
     .None
 }
 
+/// How many bytes wait for a track to claim them.
+priv fn waiting(s: Session) -> u64 {
+    let n: u64 = 0
+    for e in s.early { n += e.object.payload.len() }
+    for a in s.arriving { if a.kind == .Data && owner_of(s, a) is .None { n += a.buffer.len() } }
+    n
+}
+
 priv fn check_held(mut s: Session, id: u64) fails { Violation } {
     let held: u64 = 0
-    let waiting: u64 = 0
-    for a in s.arriving {
-        held += a.buffer.len()
-        if a.kind == .Data && owner_of(s, a) is .None { waiting += a.buffer.len() }
-    }
+    for a in s.arriving { held += a.buffer.len() }
     if held > MAX_HELD { fail Violation { code: INTERNAL_ERROR, why: "too much of objects that are not complete" } }
-    if waiting > MAX_WAITING { give_up(mut s, id) }
+    if waiting(s) > MAX_WAITING { give_up(mut s, id) }
 }
 
 priv fn finish(mut s: Session, t: u64, code: u64, reason: str) {
@@ -339,6 +387,10 @@ priv fn on_reply(mut s: Session, t: u64, move m: Message) fails { Violation } {
             let waiting: Vec<u64> = []
             for a in s.arriving { if a.kind == .Data { waiting.push(a.id) } }
             for id in waiting { digest(mut s, id)? }
+            let early = std.mem.take(mut s.early)
+            for e in move early {
+                if e.alias == alias { s.events.push_back(Event.Object { track, object: e.object.clone() }) } else { s.early.push(move e) }
+            }
         }
         .RequestError { code, reason, .. } if phase == .Asked => finish(mut s, t, code, reason)
         .PublishDone { code, reason, .. } if phase == .Live => {

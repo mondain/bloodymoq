@@ -1,0 +1,84 @@
+namespace bloodymoq
+
+fn mark(group: u64, id: u64, status: bloodymoq.moqt.Status) -> bloodymoq.moqt.Object {
+    bloodymoq.moqt.Object { group, subgroup: 0, id, status, properties: [], payload: [] }
+}
+
+fn count(mut t: Tally, group: u64, id: u64) -> bool { t.add(media_in(group, id, [])) }
+
+fn media_in(group: u64, id: u64, properties: [bloodymoq.moqt.Pair]) -> bloodymoq.moqt.Object {
+    bloodymoq.moqt.Object { group, subgroup: 0, id, status: .Normal, properties: properties.to_vec(), payload: [1, 2, 3] }
+}
+
+test "nothing missing is nothing missing" {
+    let t = Tally.new()
+    for g in 5..25u64 { for i in 0..30u64 { assert count(mut t, g, i) } }
+    assert t.objects == 600 && t.bytes == 1800 && t.groups == 20 && t.missing() == Missing { objects: 0, groups: 0 }
+}
+
+test "holes in groups and between them are counted, in any order of arrival" {
+    let t = Tally.new()
+    for i in [0u64, 3, 1] { let _ = count(mut t, 5, i) }
+    for i in [0u64, 1] { let _ = count(mut t, 8, i) }
+    // Object 2 of group 5, and groups 6 and 7.
+    assert t.missing() == Missing { objects: 1, groups: 2 }
+    let _ = count(mut t, 6, 0)
+    let _ = count(mut t, 5, 2)
+    assert t.missing() == Missing { objects: 0, groups: 1 }
+}
+
+test "the newest group may still be on its way" {
+    let t = Tally.new()
+    let _ = count(mut t, 5, 2)
+    assert t.missing().objects == 0
+    let _ = count(mut t, 6, 0)
+    assert t.missing().objects == 2
+}
+
+test "an end of group says how many there were" {
+    let t = Tally.new()
+    let _ = count(mut t, 5, 0)
+    assert t.add(mark(5, 3, .EndOfGroup))
+    let _ = count(mut t, 6, 0)
+    assert t.objects == 2 && t.missing().objects == 2
+}
+
+test "what the publisher says will never exist is not missing" {
+    let t = Tally.new()
+    let _ = count(mut t, 5, 0)
+    let _ = t.add(media_in(5, 4, [counted(0x3e, 3)]))
+    let _ = t.add(media_in(9, 0, [counted(0x3c, 3)]))
+    let _ = t.add(media_in(9, 1, [counted(0x3c, 3)]))
+    assert t.missing() == Missing { objects: 0, groups: 0 } && t.objects == 4
+}
+
+test "repeats are counted once more and not passed on" {
+    let t = Tally.new()
+    assert count(mut t, 5, 0) && !count(mut t, 5, 0) && count(mut t, 5, 1)
+    assert t.objects == 2 && t.repeats == 1
+}
+
+test "a long run forgets old groups but not what they lacked" {
+    let t = Tally.new()
+    for g in 0..5000u64 { for i in [0u64, 2] { assert count(mut t, g, i) } }
+    assert t.missing() == Missing { objects: 4999, groups: 0 } && t.open.len() < 300
+    // Far too late to tell whether it is new.
+    assert !count(mut t, 3, 1)
+}
+
+test "numbers of any size do no harm" {
+    let t = Tally.new()
+    for g in [0u64, 1 << 62, u64.MAX, 5] { for i in [u64.MAX, 0, 1 << 62] { let _ = t.add(media_in(g, i, [counted(0x3e, u64.MAX), counted(0x3c, u64.MAX)])) } }
+    // The largest numbers are more than QUIC can carry, and are not counted.
+    assert t.objects <= 9 && t.groups <= 3 && t.open.len() == t.groups
+}
+
+test "lateness is measured from the quickest arrival" {
+    let t = Tally.new()
+    // Most take 20 ms more than the quickest, a few much more.
+    for i in 0..1000i64 { t.timed(i * 33, 500_000 + i * 33 + if i == 7 { 0 } else if i % 100 == 99 { 180 } else { 20 }) }
+    assert t.late(50) == 20 && t.late(99) == 20 && t.late(100) == 180
+    t.timed(0, 90_000_000)
+    assert t.late(100) >= 10_000
+    assert Tally.new().late(50) == 0
+}

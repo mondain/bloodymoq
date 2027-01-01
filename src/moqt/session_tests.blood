@@ -114,7 +114,7 @@ test "a stream that is reset leaves nothing behind" {
     let s = agreed()
     s.arrive(DATA, hex("30 07 05 00 02 aa"), false, 0)
     s.reset(DATA, 1)
-    assert events(mut s).len() == 0 && commands(mut s).len() == 0 && s.streams() == 2
+    assert commands(mut s).len() == 0 && s.streams() == 2
 }
 
 test "a refusal, an end and a cancelled request each say so once" {
@@ -232,7 +232,52 @@ test "random bytes never trap" {
             let id = [0u64, ASK, CONTROL, DATA, 11][r.below(5)]
             s.arrive(id, bytes, r.below(4) == 0, 0)
             if r.below(8) == 0 { s.reset(id, 0) }
+            if r.below(3) == 0 { s.datagram(bytes, 0) }
             s.tick(r.below(4000) * MS)
         }
     }
+}
+
+test "datagrams reach their track too, and wait for it if they must" {
+    let s = agreed()
+    s.datagram(hex("0c 07 05 aa"), 0)
+    assert events(mut s) == [Event.Object { track: 0, object: plain(5, 0, 0, [0xaa]) }]
+
+    let s = asked()
+    s.datagram(hex("0c 07 05 aa"), 5 * MS)
+    s.datagram(hex("0c 09 05 bb"), 6 * MS)
+    assert events(mut s).len() == 0 && s.deadline() == .Some(2005 * MS)
+    s.arrive(0, hex("04 0002 07 00"), false, 0)
+    assert events(mut s) == [Event.Subscribed { track: 0, largest: .None, properties: [] }, Event.Object { track: 0, object: plain(5, 0, 0, [0xaa]) }]
+    assert s.deadline() == .Some(2006 * MS)
+    s.tick(2006 * MS)
+    assert s.deadline() is .None && commands(mut s).len() == 0
+}
+
+test "waiting datagrams are limited, and a bad one ends the session" {
+    let s = asked()
+    let d = hex("0c 07 05")
+    d.push_bytes(std.Vec.filled<u8>(1000, 0))
+    for _ in 0..1200u64 { s.datagram(d, 0) }
+    s.arrive(0, hex("04 0002 07 00"), false, 0)
+    let n = events(mut s).len()
+    assert n > 1000 && n < 1100 && s.failure() is .None
+    s.datagram(hex("10"), 0)
+    assert refused(mut s, PROTOCOL_VIOLATION)
+}
+
+test "a stream that is cut short says which group it was" {
+    let s = agreed()
+    s.arrive(DATA, hex("30 07 05 00 02 aa"), false, 0)
+    s.reset(DATA, 1)
+    assert events(mut s) == [Event.Cut { track: 0, group: 5 }]
+}
+
+test "a track's unfinished groups are those whose streams are open" {
+    let s = agreed()
+    s.arrive(DATA, hex("30 07 05 00 02 aabb"), false, 0)
+    s.arrive(DATA + 4, hex("30 07 06 00 02 aabb"), false, 0)
+    assert s.unfinished(0) == [5u64, 6] && s.unfinished(9).len() == 0
+    s.arrive(DATA, [], true, 0)
+    assert s.unfinished(0) == [6u64]
 }

@@ -1,0 +1,86 @@
+namespace bloodymoq
+
+fn receiver() -> Receiver {
+    let c = try Catalog.read(LOC_TRACKS, ["live"])
+    let Ok(c) = c else { assert false; return Receiver.new(0) }
+    let r = Receiver.new(0)
+    for i in 0..2u64 { assert r.add(c, i, 2 * i + 2) }
+    r
+}
+
+fn came(track: u64, group: u64, id: u64, at: u64) -> bloodymoq.moqt.Event {
+    let o = media(id, [counted(8, 1000), counted(0x10, at)], [1, 2, 3, 4])
+    o.group = group
+    .Object { track, object: o }
+}
+
+test "a report says what came for each track" {
+    let r = receiver()
+    for i in 0..61u64 { r.take(came(2, 1 + i / 30, i % 30, i * 100), 5000 + i * 100) }
+    r.take(came(2, 3, 2, 6200), 11_250)
+    r.take(came(2, 3, 0, 6000), 11_250)
+    r.take(came(4, 1, 0, 0), 5000)
+    r.take(came(9, 1, 0, 0), 5000)
+    let got = r.report(11_250)
+    for i in 0..4u64 { assert got[i] == [
+        "v: 62 objects in 3 groups, 0.0 MB, 9.8 a second; 0 objects and 0 groups missing, 0 groups unfinished, 1 twice, 0 unreadable, 0 streams cut short",
+        "   62 frames, 3 to start from; 0 ms late half the time, 50 ms 99% of the time, 50 ms at worst",
+        "a: 1 objects in 1 groups, 0.0 MB, 0.0 a second; 0 objects and 0 groups missing, 0 groups unfinished, 0 twice, 0 unreadable, 0 streams cut short",
+        "   1 frames, 1 to start from; 0 ms late half the time, 0 ms 99% of the time, 0 ms at worst; nothing came for the last 6.3 s",
+    ][i] }
+    // The sound was silent for most of it, so it did not come whole.
+    assert !r.is_over() && !r.is_whole(11_250)
+}
+
+test "unreadable frames and cut streams are counted" {
+    let r = receiver()
+    r.take(.Object { track: 2, object: media(0, [], [1]) }, 0)
+    r.take(.Object { track: 2, object: media(1, [], [1]) }, 0)
+    r.take(.Cut { track: 2, group: 1 }, 0)
+    r.take(came(4, 1, 0, 0), 0)
+    assert r.report(0)[0].contains("2 unreadable, 1 streams cut short") && !r.is_whole(0)
+    // Once is enough to say why.
+    assert r.notes == ["v: a frame does not say when it is"]
+}
+
+test "it is over when every track is" {
+    let r = receiver()
+    r.take(.Done { track: 2, code: 0, reason: "" }, 0)
+    assert !r.is_over()
+    r.take(.Refused { track: 4, code: 16, reason: "no\u{1b}" }, 0)
+    assert r.is_over() && !r.is_whole(11_250)
+    assert r.notes == ["v: it ended (code 0)", "a: the server refused it (code 16): no?"]
+}
+
+test "a track that leaves the catalog is over" {
+    let r = receiver()
+    let update = r#"{"version":"draft-02","tracks":[{"name":"v","packaging":"loc"}]}"#
+    r.take(.Object { track: 0, object: bloodymoq.moqt.Object { group: 2, subgroup: 0, id: 0, status: .Normal, properties: [], payload: std.bytes.of_str(update) } }, 0)
+    assert !r.is_over() && r.notes == ["a: the broadcast no longer has it"]
+}
+
+test "a track that falls silent did not come whole" {
+    let r = Receiver.new(0)
+    let c = try Catalog.read(LOC_TRACKS, ["live"])
+    let Ok(c) = c else { assert false; return }
+    assert r.add(c, 0, 2)
+    for i in 0..3u64 { r.take(came(2, 1, i, i * 33), 1000 + i * 33) }
+    assert r.is_whole(1100) && !r.report(1100)[1].contains("nothing came")
+    assert !r.is_whole(5066) && r.report(5066)[1].ends_with("; nothing came for the last 4.0 s")
+}
+
+test "a group that has not all come is unfinished, unless it is among the newest two" {
+    let r = receiver()
+    for g in 1..6u64 { r.take(came(2, g, 0, g * 1000), 5000 + g * 1000) }
+    r.take(came(4, 1, 0, 0), 11_000)
+    r.settle(2, [1, 3, 4, 5])
+    assert r.report(11_000)[0].contains(" 2 groups unfinished,") && !r.is_whole(11_000)
+    r.settle(2, [4, 5])
+    assert r.report(11_000)[0].contains(" 0 groups unfinished,") && r.is_whole(11_000)
+}
+
+test "lateness beyond what is measured is not given a number" {
+    let r = receiver()
+    for i in 0..2u64 { r.take(came(2, 1, i, i), 5000 + i * 60_000) }
+    assert r.report(65_000)[1].contains("10 s or more at worst")
+}

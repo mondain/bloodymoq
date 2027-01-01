@@ -28,11 +28,15 @@ pub fn Exchange.pass(mut e: Exchange, now: u64) {
             }
             .Reset { id, code } => e.session.reset(id, code)
             .Stopped { id, .. } => e.session.stopped(id)
+            .Datagram { bytes } => e.session.datagram(bytes, now)
             .Closed { why } => e.ended = .Some(why.clone())
             .Connected { .. } | .Opened { .. } | .Writable { .. } => {}
         }
     }
     e.session.tick(now)
+    // We could speak sooner. But if our first words overtake the end of our handshake, the Red5
+    // relay acknowledges them and never acts on them. Waiting costs one round trip.
+    if !e.quic.is_confirmed() { return }
     while e.next() is .Some(c) { if !e.obey(move c, now) { break } }
 }
 

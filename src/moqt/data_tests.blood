@@ -100,3 +100,36 @@ test "data that breaks the rules is refused" {
         assert (try objects(text)) is .Err(v) && v.code == PROTOCOL_VIOLATION
     }
 }
+
+fn datagram(text: str) -> Option<(u64, Object)> fails { Violation } { take_datagram(hex(text))? }
+
+test "a datagram is one object" {
+    // Alias 2, group 7, object 5, priority 9.
+    assert datagram("00 02 07 05 09 aabb")? == .Some((2, plain(7, 0, 5, [0xaa, 0xbb])))
+    // Object 0 and the usual priority are left out.
+    assert datagram("0c 02 07 aabb")? == .Some((2, plain(7, 0, 0, [0xaa, 0xbb])))
+    // The last of its group, and empty.
+    assert datagram("0e 02 07")? == .Some((2, plain(7, 0, 0, [])))
+    let Some((_, o)) = datagram("0d 02 07 02 1005 aa")? else { assert false; return }
+    assert number(o.properties, 0x10) == .Some(5) && o.payload == [0xaa]
+    let Some((_, o)) = datagram("28 02 07 06 03")? else { assert false; return }
+    assert o.status == .EndOfGroup && o.id == 6
+}
+
+test "a datagram of padding is nothing" { assert datagram("f0132b3e29 0000")? is .None }
+
+test "a datagram that breaks the rules is refused" {
+    for text in [
+        "",
+        "10 02 07 05 09 aa",       // a reserved bit
+        "40 02 07 05 09 aa",       // an unknown bit
+        "2a 02 07 06 03",          // a status and an end of group
+        "0d 02 07 00 aa",          // properties that are not there
+        "2d 02 07 02 1005 03",     // properties on a mark
+        "2c 02 07 01",             // an unknown status
+        "2c 02 07 03 aa",          // a payload behind a status
+        "00 02 07",                // cut short
+    ] {
+        assert (try datagram(text)) is .Err(v) && v.code == PROTOCOL_VIOLATION
+    }
+}

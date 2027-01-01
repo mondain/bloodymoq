@@ -1,0 +1,61 @@
+namespace bloodymoq
+
+fn counted(kind: u64, n: u64) -> bloodymoq.moqt.Pair { bloodymoq.moqt.Pair { kind, value: .Number { n } } }
+fn held(kind: u64, text: str) -> bloodymoq.moqt.Pair { bloodymoq.moqt.Pair { kind, value: .Blob { bytes: bytes_of(text) } } }
+
+fn media(id: u64, properties: [bloodymoq.moqt.Pair], payload: [u8]) -> bloodymoq.moqt.Object {
+    bloodymoq.moqt.Object { group: 1, subgroup: 0, id, status: .Normal, properties: properties.to_vec(), payload: payload.to_vec() }
+}
+
+const LOC_TRACKS: str = r#"{"version":"draft-02","tracks":[{"name":"v","packaging":"loc","codec":"avc1.64001E","initRef":"vi"},{"name":"a","packaging":"loc","codec":"mp4a.40.2","initRef":"ai"},{"name":"b","packaging":"loc","codec":"mp4a.40.2","initRef":"bi"},{"name":"n","packaging":"loc","codec":"avc3.64001E"}],"initDataList":[{"id":"vi","type":"object-property","data":"0x0D"},{"id":"ai","type":"track-property","data":"0x0F"},{"id":"bi","type":"inline","data":"EZBW5QA="}]}"#
+
+fn unpacker(text: str, i: u64) -> Unpacker fails { MediaError } {
+    let c = try Catalog.read(text, ["live"])
+    let Ok(c) = c else { fail MediaError { why: "no catalog" } }
+    Unpacker.new(c, c.tracks[i])?
+}
+
+test "a LOC video frame, as moqxr sends it" {
+    let u = unpacker(LOC_TRACKS, 0)?
+    assert u.config.len() == 0
+    let first = u.unpack(media(0, [counted(8, 15360), held(9, "e0"), held(0x0d, "0164"), counted(0x10, 15360)], [1, 2]))?
+    assert first == [Sample { pts: 1000, key: true, bytes: [1, 2] }] && u.config == [0x01u8, 0x64]
+    let second = u.unpack(media(1, [counted(8, 15360), held(9, "c0"), counted(0x10, 15872)], [3]))?
+    assert second == [Sample { pts: 1033, key: false, bytes: [3] }] && u.config == [0x01u8, 0x64]
+}
+
+test "without a mark, a group's first frame is the one to start from" {
+    let u = unpacker(LOC_TRACKS, 3)?
+    assert u.unpack(media(0, [counted(8, 1000), counted(0x10, 5)], [1]))?[0].key
+    assert !u.unpack(media(1, [counted(8, 1000), counted(0x10, 5)], [1]))?[0].key
+}
+
+test "LOC sound is all starting points, and its config may be the track's or the catalog's" {
+    let u = unpacker(LOC_TRACKS, 1)?
+    u.learn([counted(8, 48000), held(0x0f, "1190")])
+    assert u.config == [0x11u8, 0x90]
+    assert u.unpack(media(3, [counted(0x10, 48000)], [1]))? == [Sample { pts: 1000, key: true, bytes: [1] }]
+    assert unpacker(LOC_TRACKS, 2)?.config == bytes_of("119056e500")
+}
+
+test "without a timescale, LOC times are microseconds of wall clock" {
+    let u = unpacker(LOC_TRACKS, 3)?
+    assert u.unpack(media(0, [counted(0x10, 1_798_777_704_491_250)], [1]))?[0].pts == 1_798_777_704_491
+}
+
+test "LOC that cannot be used says why" {
+    let u = unpacker(LOC_TRACKS, 3)?
+    assert (try u.unpack(media(0, [], [1]))) == .Err(MediaError { why: "a frame does not say when it is" })
+    assert (try u.unpack(media(0, [counted(8, 0), counted(0x10, 1)], [1]))) is .Err(_)
+    assert (try u.unpack(media(0, [counted(8, 1), counted(0x10, u64.MAX)], [1]))) is .Err(_)
+    assert (try u.unpack(media(0, [counted(8, 1), counted(0x10, 1)], []))) is .Err(_)
+}
+
+test "CMAF takes its init segment from the catalog" {
+    let text = "{\"version\":\"draft-02\",\"tracks\":[{\"name\":\"a\",\"packaging\":\"cmaf\",\"codec\":\"mp4a.40.2\",\"initRef\":\"x\"},{\"name\":\"b\",\"packaging\":\"cmaf\",\"codec\":\"mp4a.40.2\"},{\"name\":\"c\",\"packaging\":\"cmaf\",\"codec\":\"avc1.64001E\",\"initRef\":\"x\"}],\"initDataList\":[{\"id\":\"x\",\"type\":\"inline\",\"data\":\"${AUDIO_INIT}\"}]}"
+    let u = unpacker(text, 0)?
+    assert u.config == bytes_of("119056e500")
+    assert u.unpack(media(0, [], base64(AUDIO_OBJECT)))?[0].pts == 213
+    assert (try unpacker(text, 1)) is .Err(MediaError { why }) && why == "its init data is not in the catalog"
+    assert (try unpacker(text, 2)) is .Err(MediaError { why }) && why == "its init data is for sound"
+}

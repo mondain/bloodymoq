@@ -1,0 +1,124 @@
+namespace bloodymoq
+
+/// The init segments and an audio object that moqxr 0.4.26 made for a test clip.
+const VIDEO_INIT: str = "AAAAHGZ0eXBpc281AAACAGlzbzVpc282bXA0MQAAAuxtb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAB73RyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAACgAAAAWgAAAAAAYttZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAADwAAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVvSGFuZGxlcgAAAAE2bWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAAA9nN0YmwAAACqc3RzZAAAAAAAAAABAAAAmmF2YzEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAACgAFoAEgAAABIAAAAAAAAAAEVTGF2YzYyLjIxLjEwMCBsaWJ4MjY0AAAAAAAAAAAAAAAY//8AAAA0YXZjQwFkAB7/4QAZZ2QAHqy0BQF/y4CIAAADAAgAAAMB4HixdQEABGjvD8v9+PgAAAAAEHBhc3AAAAABAAAAAQAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAAKG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjIuNi4xMDM="
+const AUDIO_INIT: str = "AAAAHGZ0eXBpc281AAACAGlzbzVpc282bXA0MQAAArxtb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAABv3RyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAQEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAVttZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAALuAAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAAEGbWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAADKc3RibAAAAH5zdHNkAAAAAAAAAAEAAABubXA0YQAAAAAAAAABAAAAAAAAAAAAAgAQAAAAALuAAAAAAAA2ZXNkcwAAAAADgICAJQACAASAgIAXQBUAAAAAAfQAAAH0AAWAgIAFEZBW5QAGgICAAQIAAAAUYnRydAAAAAAAAfQAAAH0AAAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAAKG12ZXgAAAAgdHJleAAAAAAAAAACAAAAAQAAAAAAAAAAAAAAAAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjIuNi4xMDM="
+const AUDIO_OBJECT: str = "AAAAZG1vb2YAAAAQbWZoZAAAAAAAAAALAAAATHRyYWYAAAAQdGZoZAACAAAAAAACAAAAEHRmZHQAAAAAAAAoAAAAACR0cnVuAQAPAQAAAAEAAABsAAAEAAAAAVoCAAAAAAAAAAAAAWJtZGF0IRqP////f4DfZ4XRYJoVDAWLQdCpNC9V/H/1/n/8ZK9qUW11l1ncQCrrJN6nN7UM+7qhNfeF54nMpk0vJw66IN6hJYIMOCXg6/U8ek5dx4967VLYl4IWk0AwIoJqw4icx5KF0IGcBf1ipqH1JnoEjvFbswVMFMMaaoqdb8Q3wCOhMJLz313HVreaVU4a7luzkBuGJcTCqF0zet4U+wU8sE8z+EyJdLDMwing5L+x4Eef097Kggv2t9Tq39Qtqt7NVJz+9hDtu0XVXBN+hpEgF05nV+pJEq5LaflLiSTjJeNEsgVAXmekh/hv/2/SapDjkkBRT+LwmCp2fJirncRhy5RG3AqYg1zZ3Yj4UR3T08e2Xt6vZ5cPnrdO+Orn2W2ml3V+zumSlZ9FhvHehFGh8mheq/j/6/z/+Mle1KLa6y6zuIBV1km9QKAAAAAAAAAAAAAAAAAAAAAA4A=="
+
+fn base64(text: str) -> Vec<u8> { std.enc.base64_decode_vec(text, std.enc.Base64.Standard) ?? [] }
+
+fn bytes_of(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text.replace(" ", "")) ?? [] }
+
+fn boxed(kind: str, parts: [Vec<u8>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 8
+    for p in parts { n += p.len() }
+    out.push_u32_be(n.to_u32())
+    out.push_str(kind)
+    for p in parts { out.push_bytes(p) }
+    out.into_vec()
+}
+
+fn init(text: str) -> Init fails { MediaError } { Init.read(base64(text))? }
+
+test "moqxr's init segments say what the decoder needs" {
+    let v = init(VIDEO_INIT)?
+    assert v.video && v.timescale == 15360
+    assert v.config == bytes_of("0164001effe100196764001eacb405017fcb8088000003000800000301e078b17501000468ef0fcbfdf8f800")
+    let a = init(AUDIO_INIT)?
+    assert !a.video && a.timescale == 48000 && a.config == bytes_of("119056e500")
+}
+
+test "moqxr's audio object holds one frame" {
+    let list = init(AUDIO_INIT)?.samples(base64(AUDIO_OBJECT))?
+    // The eleventh frame of 1024 samples at 48 kHz.
+    assert list.len() == 1 && list[0].pts == 213 && list[0].key && list[0].bytes.len() == 346
+}
+
+/// Two video frames of three and two bytes, shown in the other order.
+fn chunk(at: u32, flags: str) -> Vec<u8> {
+    let time = std.bytes.Bytes.new()
+    time.push_u32_be(0)
+    time.push_u32_be(at)
+    let tfhd = boxed("tfhd", [bytes_of("00020000 00000001")])
+    let tfdt = boxed("tfdt", [time.into_vec()])
+    // Signed offsets; a data offset, and for each: duration, size, flags and offset.
+    let trun = boxed("trun", [bytes_of("01000f01 00000002 0000007c"), bytes_of("00000200 00000003"), bytes_of(flags), bytes_of("00000200 00000200 00000002 01010000 fffffe00")])
+    let moof = boxed("moof", [boxed("mfhd", [bytes_of("00000000 00000001")]), boxed("traf", [tfhd, tfdt, trun])])
+    assert moof.len() == 0x74
+    moof.push_bytes(boxed("mdat", [[1, 2, 3, 4, 5]]))
+    moof
+}
+
+test "every frame of every chunk comes out" {
+    let v = init(VIDEO_INIT)?
+    let object = boxed("styp", [bytes_of("00000000")])
+    object.push_bytes(chunk(15360, "02000000"))
+    object.push_bytes(chunk(16384, "01010000"))
+    assert v.samples(object)? == [
+        Sample { pts: 1033, key: true, bytes: [1, 2, 3] },
+        Sample { pts: 1000, key: false, bytes: [4, 5] },
+        Sample { pts: 1100, key: false, bytes: [1, 2, 3] },
+        Sample { pts: 1066, key: false, bytes: [4, 5] },
+    ]
+}
+
+test "what the init segment gives need not be repeated" {
+    let v = init(VIDEO_INIT)?
+    v.duration = 1536
+    v.size = 2
+    v.flags = 0x0101_0000
+    // A wide time, no sizes, and a first frame that differs.
+    let moof = boxed("moof", [boxed("traf", [
+        boxed("tfhd", [bytes_of("00020000 00000001")]), boxed("tfdt", [bytes_of("01000000 0000000000003c00")]),
+        boxed("trun", [bytes_of("00000005 00000002 00000054 02000000")]),
+    ])])
+    assert moof.len() == 0x4c
+    moof.push_bytes(boxed("mdat", [[1, 2, 3, 4]]))
+    assert v.samples(moof)? == [Sample { pts: 1000, key: true, bytes: [1, 2] }, Sample { pts: 1100, key: false, bytes: [3, 4] }]
+}
+
+test "another track's frames are not ours" {
+    let v = init(VIDEO_INIT)?
+    v.track = 2
+    assert (try v.samples(chunk(15360, "02000000"))) == .Err(MediaError { why: "it has no media" })
+}
+
+fn refusal(object: [u8]) -> str { try { let _ = init(VIDEO_INIT)?.samples(object)?; "" } catch { MediaError { why } => why } }
+
+test "an object that makes no sense says why" {
+    assert refusal([]) == "it has no media"
+    assert refusal(boxed("mdat", [[1, 2]])) == "it has no media"
+    assert refusal([0, 0, 0, 7, 1, 2, 3, 4]) == "a box has a bad length"
+    assert refusal([0, 0, 0, 90, 1, 2, 3, 4]) == "a box has a bad length"
+    let cut = chunk(0, "02000000")
+    cut.truncate(cut.len() - 1)
+    assert refusal(cut) != ""
+    assert (try Init.read([])) is .Err(_)
+    assert (try Init.read(boxed("moov", []))) is .Err(_)
+}
+
+test "a count of frames that is not there is no work" {
+    let moof = boxed("moof", [boxed("traf", [
+        boxed("tfhd", [bytes_of("00020000 00000001")]), boxed("tfdt", [bytes_of("00000000 00000000")]),
+        boxed("trun", [bytes_of("00000001 ffffffff 00000008")]),
+    ])])
+    assert refusal(moof) == "a chunk has too many frames"
+}
+
+test "damaged media never traps" {
+    let r = std.rand.seeded(7)
+    let v = init(VIDEO_INIT)?
+    let a = init(AUDIO_INIT)?
+    for round in 0..20_000u64 {
+        let bytes = match round % 4 { 0 => base64(VIDEO_INIT), 1 => base64(AUDIO_INIT), 2 => chunk(15360, "02000000"), _ => base64(AUDIO_OBJECT) }
+        for _ in 0..r.below(4) + 1 { bytes[r.below(std.num.min<u64>(bytes.len(), 700))] = (r.next() & 0xff).to_u8() }
+        if r.below(4) == 0 { bytes.truncate(r.below(bytes.len())) }
+        if round % 4 < 2 {
+            if (try Init.read(bytes)) is .Ok(i) { let _ = try i.samples(chunk(15360, "02000000")) }
+        } else {
+            let _ = try v.samples(bytes)
+            let _ = try a.samples(bytes)
+        }
+    }
+}
