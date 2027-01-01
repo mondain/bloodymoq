@@ -1,0 +1,20 @@
+name: Set up
+description: Install FFmpeg, SDL2 and the Blood version package.blood pins
+
+runs:
+  using: composite
+  steps:
+    - name: Install FFmpeg and SDL2
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends clang libavcodec-dev libavutil-dev libsdl2-dev
+
+    # The installer checks the download against the release's SHA-256 sums.
+    - name: Install Blood
+      shell: bash
+      run: |
+        version=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' package.blood)
+        curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+        sh "$RUNNER_TEMP/install.sh" --version "$version"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"

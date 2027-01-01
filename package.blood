@@ -16,8 +16,7 @@ Package {
         }
     }
     deps: [
-        // A checkout beside this one, until `bloodyquic` is published.
-        Dep { name: "bloodyquic", source: .Git { url: "file:///media/mondain/terrorbyte/workspace/github/bloodyquic", tag: "v0.3.0" }, caps: [.Fs, .Net, .Clock] }
+        Dep { name: "bloodyquic", source: .Git { url: "https://github.com/mondain/bloodyquic.git", tag: "v0.3.0" }, caps: [.Fs, .Net, .Clock] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

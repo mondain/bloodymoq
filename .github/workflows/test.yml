@@ -1,0 +1,30 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/setup
+
+      - name: Check
+        run: blood check
+
+      - name: Test
+        run: blood test --release
+
+      - name: Build
+        run: |
+          blood build bloodymoq.main --release -o bloodymoq
+          ./bloodymoq --help

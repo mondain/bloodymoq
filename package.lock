@@ -2,7 +2,7 @@ Lock {
   deps: [
     LockedDep {
       name: "bloodyquic"
-      url: "file:///media/mondain/terrorbyte/workspace/github/bloodyquic"
+      url: "https://github.com/mondain/bloodyquic.git"
       version: "0.3.0"
       ref: "refs/tags/v0.3.0"
       commit: "50b5ce47f8ceaf64a48ca1b5bf85015fd7a25e88"
