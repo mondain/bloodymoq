@@ -1,0 +1,196 @@
+namespace bloodymoq
+
+/// AAC-LC at 48 kHz in stereo.
+const ASC: [u8; 2] = [0x11, 0x90]
+const BOTH: str = r#"{"version":"draft-02","tracks":[{"name":"v","packaging":"loc","codec":"avc1.42c01f"},{"name":"a","packaging":"loc","codec":"mp4a.40.2"}]}"#
+
+fn with_sound() -> Screening fails { CatalogError, MediaError } {
+    let c = Catalog.read(BOTH, ["live"])?
+    let s = Screening.new(c, 0, 2, (8, 2), 0)?
+    s.add_sound(c, 1, 4, false)?
+    s
+}
+
+fn sound_at(id: u64, ms: u64) -> bloodymoq.moqt.Object {
+    let properties: Vec<bloodymoq.moqt.Pair> = [
+        bloodymoq.moqt.Pair { kind: 0x08, value: .Number { n: 1000 } }, bloodymoq.moqt.Pair { kind: 0x0f, value: .Blob { bytes: ASC.to_vec() } },
+        bloodymoq.moqt.Pair { kind: 0x10, value: .Number { n: ms } },
+    ]
+    bloodymoq.moqt.Object { group: 1, subgroup: 0, id, status: .Normal, properties, payload: [7, 8] }
+}
+
+/// Twenty blocks of 20 ms from 1000 on, so that it starts at time 0. None has been decoded.
+fn playing() -> Screening fails { CatalogError, MediaError } {
+    let s = with_sound()?
+    for i in 0..20u64 { s.arrive(4, sound_at(i, 1000 + i * 20), 0) }
+    s
+}
+
+/// The decoder gives back 20 ms at half of full scale.
+fn decoded(mut s: Screening, pts: i64) { s.sound(1, pts, 48000, 2, std.Vec.filled<f32>(1920, 0.5)) }
+
+fn all(mut s: Screening) -> Vec<Ask> {
+    let out: Vec<Ask> = []
+    while s.next() is .Some(a) { out.push(a) }
+    out
+}
+
+fn plays(asks: [Ask]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for a in asks { if a is .Play { at, .. } { out.push(at) } }
+    out
+}
+
+fn near(a: f64, b: f64) -> bool { a - b < 0.0001 && b - a < 0.0001 }
+
+fn nothing() -> bloodymoq.moqt.Session { bloodymoq.moqt.Session.new("", "") }
+
+test "what a decoder must know is in the config" {
+    assert audio_shape(ASC) == .Some((48000, 2))
+    assert audio_shape([0x12, 0x08]) == .Some((44100, 1))
+    // The rate written out: 32000 in 24 bits, and then two channels.
+    assert audio_shape([0x17, 0x80, 0x3e, 0x80, 0x10]) == .Some((32000, 2))
+    for bad in [[0x11u8], [0x16u8]] { assert audio_shape(bad) is .None }
+    assert audio_shape([]) is .None && audio_shape([0x16, 0x90]) is .None && audio_shape([0x11, 0x80]) is .None
+}
+
+test "sound goes to its own decoder" {
+    let s = playing()?
+    let q = nothing()
+    s.run(mut q, 0)
+    let asks = all(mut s)
+    assert asks.len() == 21
+    assert asks[0] == .Listen { epoch: 1, rate: 48000, channels: 2, config: ASC.to_vec() }
+    assert asks[1] == .Hear { pts: 1000, bytes: [7, 8] } && asks[2] == .Hear { pts: 1020, bytes: [7, 8] }
+}
+
+test "blocks are played one right after the other" {
+    let s = playing()?
+    let q = nothing()
+    s.tune(.Some(Clock { at: 5.0, delay: 0.01 }), 0)
+    s.run(mut q, 0)
+    let _ = all(mut s)
+    for i in 0..3i64 { decoded(mut s, 1000 + i * 20) }
+    s.run(mut q, 0)
+    let at = plays(all(mut s))
+    assert at.len() == 3 && near(at[0], 5.02) && near(at[1], 5.04) && near(at[2], 5.06)
+}
+
+test "a hole stays silent, so that what follows is on time" {
+    let s = playing()?
+    let q = nothing()
+    s.tune(.Some(Clock { at: 5.0, delay: 0.0 }), 0)
+    s.run(mut q, 0)
+    let _ = all(mut s)
+    decoded(mut s, 1000)
+    decoded(mut s, 1060)
+    s.run(mut q, 0)
+    let at = plays(all(mut s))
+    assert at.len() == 2 && near(at[1] - at[0], 0.06)
+}
+
+test "nothing is played before the clock runs" {
+    let s = with_sound()?
+    for i in 0..5u64 { s.arrive(4, sound_at(i, 1000 + i * 20), 0) }
+    let q = nothing()
+    s.tune(.Some(Clock { at: 5.0, delay: 0.0 }), 0)
+    s.run(mut q, 0)
+    decoded(mut s, 1000)
+    s.run(mut q, 10)
+    assert plays(all(mut s)).len() == 0
+    for i in 5..20u64 { s.arrive(4, sound_at(i, 1000 + i * 20), 20) }
+    s.run(mut q, 20)
+    assert plays(all(mut s)).len() == 1
+}
+
+test "the picture follows what is heard" {
+    let s = playing()?
+    let q = nothing()
+    s.tune(.Some(Clock { at: 5.0, delay: 0.1 }), 0)
+    s.run(mut q, 0)
+    for i in 0..10i64 { decoded(mut s, 1000 + i * 20) }
+    s.run(mut q, 0)
+    // It starts at 5.02 and is heard 0.1 later, so at 5.1 the block for 980 would be heard.
+    s.tune(.Some(Clock { at: 5.1, delay: 0.1 }), 100)
+    s.run(mut q, 100)
+    assert s.pacer.position(100) == .Some(980)
+}
+
+test "without a sound card the picture goes on" {
+    for stuck in [false, true] {
+        let s = playing()?
+        let q = nothing()
+        for now in [0i64, 200, 400, 600, 800] {
+            if stuck { s.tune(.Some(Clock { at: 5.0, delay: 0.0 }), now) }
+            s.arrive(4, sound_at(20 + now.to_u64() / 20, 1400 + now.to_u64()), now)
+            s.run(mut q, now)
+            if now == 0 { for i in 0..20i64 { decoded(mut s, 1000 + i * 20) } }
+        }
+        assert s.pacer.position(800) is .Some(at) && at > 1200
+        if !stuck { assert plays(all(mut s)).len() == 0 }
+    }
+}
+
+test "after a jump what was going to be played is not" {
+    let s = playing()?
+    let q = nothing()
+    s.tune(.Some(Clock { at: 5.0, delay: 0.0 }), 0)
+    s.run(mut q, 0)
+    decoded(mut s, 1000)
+    s.run(mut q, 0)
+    let _ = all(mut s)
+    s.arrive(4, sound_at(20, 900_000), 10)
+    s.run(mut q, 10)
+    let hushed = false
+    let fresh = false
+    for a in all(mut s) {
+        if a is .Hush { hushed = true }
+        if a is .Listen { epoch, .. } && epoch == 2 { fresh = true }
+    }
+    assert hushed && fresh
+    // The old decoder's sound no longer counts.
+    decoded(mut s, 1020)
+    s.run(mut q, 10)
+    assert plays(all(mut s)).len() == 0
+}
+
+test "sound that cannot be decoded does not stop the picture" {
+    let s = playing()?
+    let q = nothing()
+    s.run(mut q, 0)
+    s.deaf(1, "not supported")
+    s.arrive(2, frame(1, 0, 1400, AVCC), 0)
+    s.arrive(2, frame(1, 1, 1500, AVCC), 0)
+    s.run(mut q, 10)
+    s.picture(1, 1400, Raster { width: 4, height: 2, stride: 4, step: 1, aspect: 2.0, full_range: true }, std.Vec.filled<u8>(8, 255))
+    s.run(mut q, 450)
+    let below = ""
+    for a in all(mut s) { if a is .Draw { below: b, .. } { below = b.clone() } }
+    assert below.ends_with("no sound: this browser cannot decode it: not supported")
+}
+
+test "the levels are shown, and whether it is muted" {
+    let s = playing()?
+    let q = nothing()
+    s.arrive(2, frame(1, 0, 1000, AVCC), 0)
+    s.run(mut q, 0)
+    for i in 0..20i64 { decoded(mut s, 1000 + i * 20) }
+    s.run(mut q, 200)
+    // There is no sound card yet.
+    assert s.sound_line() == "silent L[##### ] R[##### ]"
+    s.tune(.Some(Clock { at: 5.0, delay: 0.0 }), 200)
+    assert s.sound_line() == "sound L[##### ] R[##### ]"
+    s.mute(true)
+    assert s.sound_line() == "muted L[##### ] R[##### ]"
+}
+
+test "it ends when both the picture and the sound have" {
+    let s = playing()?
+    let q = nothing()
+    s.run(mut q, 0)
+    s.end(2, "the broadcast ended (code 2)", 0)
+    s.run(mut q, 300)
+    assert s.finished(q, 300) is .None && s.finished(q, 9000) is .None
+    s.end(4, "the broadcast ended (code 2)", 300)
+    assert s.finished(q, 2400) == .Some("the broadcast ended (code 2)")
+}

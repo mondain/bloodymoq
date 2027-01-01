@@ -1,0 +1,203 @@
+/// Plays the sound of a broadcast on a web page, for `Screening`. It does no I/O either: it says
+/// what the browser should decode, and when on the sound card's clock each block should start.
+namespace bloodymoq
+
+/// The sound card's clock.
+@derive(Copy, Eq, Show)
+pub struct Clock {
+    /// What it says now, in seconds.
+    pub at: f64
+    /// How long it takes until what is played now is heard, in seconds.
+    pub delay: f64
+}
+
+/// How far ahead of the clock the first block starts, in seconds. The card takes a while to begin.
+priv const HEAD_START: f64 = 0.02
+/// A clock that stands still for longer than this is no clock.
+priv const STUCK_MS: i64 = 500
+
+/// A decoded block: all samples of the first channel, then all of the next.
+priv struct Block { pts: i64, rate: u32, channels: u32, samples: Vec<f32> }
+
+/// How loud a block is, for when it is heard.
+@derive(Copy)
+priv struct Loud { pts: i64, ms: f64, power: bloodymoq.meter.Power }
+
+pub struct Hearing {
+    priv asks: std.VecDeque<Ask>
+    /// The track's name, and its number in the session.
+    priv name: str
+    priv track: u64
+    priv unpacker: Unpacker
+    priv timeline: Timeline
+    /// As in `Screening`.
+    priv epoch: u32
+    priv config: Option<Vec<u8>>
+    priv broken: u64
+    priv worked: bool
+    /// What has been decoded and not yet been given to the card.
+    priv blocks: std.VecDeque<Block>
+    /// Where what the card was given ends: the media time, and the time on the card's clock.
+    priv playing: Option<(i64, f64)>
+    priv clock: Option<Clock>
+    /// The last that the clock said, and when it first said so.
+    priv moved: Option<(f64, i64)>
+    priv loud: std.VecDeque<Loud>
+    priv meter: bloodymoq.meter.Meter
+    priv muted: bool
+    /// Nothing more will come.
+    priv over: bool
+    /// Why there is no sound although there should be.
+    priv trouble: Option<str>
+}
+
+pub fn Hearing.new(c: Catalog, i: u64, track: u64, muted: bool) -> Hearing fails { MediaError } requires i < c.tracks.len() {
+    Hearing {
+        asks: std.VecDeque.new<Ask>(), name: c.tracks[i].name.clone(), track, unpacker: Unpacker.new(c, c.tracks[i])?, timeline: Timeline.new(), epoch: 1,
+        config: .None, broken: 0, worked: false, blocks: std.VecDeque.new<Block>(), playing: .None, clock: .None, moved: .None,
+        loud: std.VecDeque.new<Loud>(), meter: bloodymoq.meter.Meter.new(), muted, over: false, trouble: .None,
+    }
+}
+
+priv const RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+
+/// The samples a second and the channels in an `AudioSpecificConfig` (ISO/IEC 14496-3 section 1.6.2.1).
+pub fn audio_shape(config: [u8]) -> Option<(u32, u32)> {
+    if config.len < 2 { return .None }
+    let index = (config[0].to_u64() & 7) << 1 | config[1].to_u64() >> 7
+    let (rate, last) = if index == 15 {
+        if config.len < 5 { return .None }
+        ((config[1].to_u32() & 0x7f) << 17 | config[2].to_u32() << 9 | config[3].to_u32() << 1 | config[4].to_u32() >> 7, config[4])
+    } else if index < 13 { (RATES[index], config[1]) } else { return .None }
+    let channels = (last >> 3).to_u32() & 15
+    if rate == 0 || channels == 0 || channels > 7 { return .None }
+    // Seven means 7.1, which is eight.
+    .Some((rate, if channels == 7 { 8 } else { channels }))
+}
+
+/// Takes what the sound card's clock says, if there is a card that plays.
+pub fn Hearing.tune(mut h: Hearing, clock: Option<Clock>, now: i64) {
+    h.clock = clock
+    let Some(c) = clock else {
+        h.playing = .None
+        h.moved = .None
+        return
+    }
+    if h.moved is .Some((at, since)) && at == c.at {
+        if now - since > STUCK_MS {
+            h.clock = .None
+            h.playing = .None
+        }
+        return
+    }
+    h.moved = .Some((c.at, now))
+}
+
+/// Takes a block from the decoder with this number.
+pub fn Hearing.decoded(mut h: Hearing, epoch: u32, pts: i64, rate: u32, channels: u32, samples: [f32]) {
+    if epoch != h.epoch || rate == 0 || channels == 0 || channels > 8 { return }
+    let n = channels.to_u64()
+    let frames = samples.len / n
+    if frames == 0 || samples.len > bloodymoq.codec.MAX_SAMPLES || samples.len != frames * n { return }
+    h.broken = 0
+    h.worked = true
+    let other = if n > 1 { frames } else { 0 }
+    let pairs: Vec<f32> = []
+    for i in 0..frames {
+        pairs.push(samples[i])
+        pairs.push(samples[other + i])
+    }
+    h.loud.push_back(Loud { pts, ms: frames.to_f64() * 1000.0 / rate.to_f64(), power: bloodymoq.meter.Power.of(pairs, 2) })
+    h.blocks.push_back(Block { pts, rate, channels, samples: samples.to_vec() })
+}
+
+/// Leaves the decoder, and forgets what was to be played.
+pub fn Hearing.start_afresh(mut h: Hearing) {
+    h.epoch += 1
+    h.config = .None
+    h.blocks.clear()
+    h.loud.clear()
+    h.playing = .None
+    h.asks.push_back(.Hush)
+}
+
+pub fn Hearing.give_up(mut h: Hearing, why: str) {
+    h.over = true
+    h.trouble = .Some(why.clone())
+}
+
+/// The decoder with this number broke down.
+pub fn Hearing.broke(mut h: Hearing, epoch: u32, why: str) {
+    if epoch != h.epoch || h.over { return }
+    h.broken += 1
+    h.epoch += 1
+    h.config = .None
+    if !h.worked || h.broken >= MAX_BROKEN { h.give_up(with_reason("this browser cannot decode it", why)) }
+}
+
+/// Does what it is time for, and keeps the clock with what is heard.
+pub fn Hearing.run(mut h: Hearing, mut session: bloodymoq.moqt.Session, mut pacer: bloodymoq.pacer.Pacer, now: i64) {
+    if h.playing is .Some((end, until)) && h.clock is .Some(c) {
+        let left = until - c.at
+        if left > 0.0 { pacer.follow_audio(now, end - ((left + c.delay) * 1000.0 + 0.5).to_i64()) } else { h.playing = .None }
+    }
+    if h.trouble is .None { h.decode(mut session, pacer, now) }
+    let Some(at) = pacer.position(now) else { return }
+    while h.blocks.front() is .Some(next) {
+        // With no card, they go when their time has come.
+        if h.clock is .None && next.pts > at { break }
+        if h.blocks.pop_front() is .Some(b) && h.clock is .Some(c) { h.play(move b, at, c) }
+    }
+    while h.loud.front() is .Some(next) {
+        if next.pts > at { break }
+        if h.loud.pop_front() is .Some(l) { h.meter.feed(l.power, l.ms) }
+    }
+}
+
+priv fn Hearing.decode(mut h: Hearing, mut session: bloodymoq.moqt.Session, pacer: bloodymoq.pacer.Pacer, now: i64) {
+    while h.timeline.next(pacer.position(now), session.unfinished(h.track)) is .Some(step) {
+        match step {
+            .Skip { before } => session.abandon(h.track, before)
+            .Play { piece } => {
+                let same = if h.config is .Some(c) { c.view_of() == piece.config.view_of() } else { false }
+                if !same {
+                    let Some((rate, channels)) = audio_shape(piece.config) else {
+                        h.give_up("its configuration makes no sense")
+                        return
+                    }
+                    h.asks.push_back(Ask.Listen { epoch: h.epoch, rate, channels, config: piece.config.clone() })
+                    h.config = .Some(piece.config.clone())
+                }
+                for x in piece.samples { h.asks.push_back(Ask.Hear { pts: x.pts, bytes: x.bytes.clone() }) }
+            }
+        }
+    }
+}
+
+/// Gives a block to the card. `at` is being shown.
+priv fn Hearing.play(mut h: Hearing, move b: Block, at: i64, c: Clock) {
+    let frames = b.samples.len() / b.channels.to_u64()
+    let end = b.pts + (frames * 1000 / b.rate.to_u64()).to_i64()
+    let start = match h.playing {
+        .Some((last, until)) => until + bloodymoq.speaker.hole(b.pts, last, b.rate).to_f64() / b.rate.to_f64()
+        .None => {
+            if end <= at { return }
+            std.num.max<f64>(c.at + HEAD_START, c.at - c.delay + (b.pts - at).to_f64() / 1000.0)
+        }
+    }
+    h.playing = .Some((end, start + frames.to_f64() / b.rate.to_f64()))
+    h.asks.push_back(Ask.Play { at: start, rate: b.rate, channels: b.channels, samples: b.samples.clone() })
+}
+
+/// Whether all that came has been heard.
+pub fn Hearing.is_done(h: Hearing, at: Option<i64>) -> bool {
+    if h.trouble is .Some(_) { return true }
+    if h.timeline.waiting() > 0 || h.blocks.len() > 0 { return false }
+    if h.playing is .Some((end, _)) && at is .Some(now) { end <= now } else { true }
+}
+
+pub fn Hearing.line(h: Hearing) -> str {
+    if h.trouble is .Some(why) { return "no sound: ${printable(why)}" }
+    let (left, right) = h.meter.levels()
+    "${if h.muted { "muted" } else if h.clock is .None { "silent" } else { "sound" }} L${bar(left, BAR)} R${bar(right, BAR)}"
+}

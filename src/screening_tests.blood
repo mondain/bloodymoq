@@ -29,7 +29,7 @@ fn quiet() -> bloodymoq.moqt.Session { bloodymoq.moqt.Session.new("", "") }
 /// One with 400 ms of pictures in it, so that it has started at time 0.
 fn started() -> (Screening, bloodymoq.moqt.Session) fails { CatalogError, MediaError } {
     let s = new_screening()?
-    for i in 0..5u64 { s.arrive(frame(1, i, 1000 + i * 100, AVCC), 0) }
+    for i in 0..5u64 { s.arrive(2, frame(1, i, 1000 + i * 100, AVCC), 0) }
     let q = quiet()
     s.run(mut q, 0)
     (move s, move q)
@@ -46,7 +46,7 @@ test "frames go to a decoder that is told how to read them" {
 
 test "without a config, the catalog names the codec" {
     let s = new_screening()?
-    for i in 0..5u64 { s.arrive(frame(1, i, 1000 + i * 100, []), 0) }
+    for i in 0..5u64 { s.arrive(2, frame(1, i, 1000 + i * 100, []), 0) }
     let q = quiet()
     s.run(mut q, 0)
     assert wanted(mut s)[0] == .Decoder { epoch: 1, codec: "avc1.42c01f", config: [] }
@@ -101,10 +101,10 @@ test "a decoder that breaks down is replaced at the next key frame, but not for 
     white(mut s, 1, 1100)
     assert s.broke(1, "bad data") is .None
     let _ = wanted(mut s)
-    s.arrive(frame(1, 5, 1500, AVCC), 100)
+    s.arrive(2, frame(1, 5, 1500, AVCC), 100)
     s.run(mut q, 100)
     assert wanted(mut s).len() == 0
-    for i in 0..3u64 { s.arrive(frame(2, i, 1600 + i * 100, AVCC), 200) }
+    for i in 0..3u64 { s.arrive(2, frame(2, i, 1600 + i * 100, AVCC), 200) }
     s.run(mut q, 200)
     let asks = wanted(mut s)
     assert asks.len() > 1 && asks[0] is .Decoder { epoch, .. } && epoch == 2 && asks[1] is .Decode { key, .. } && key
@@ -119,9 +119,9 @@ test "timestamps that jump start it afresh" {
     let (s, q) = started()?
     let _ = wanted(mut s)
     white(mut s, 1, 1300)
-    for i in 0..5u64 { s.arrive(frame(2, i, 900_000 + i * 100, AVCC), 50) }
+    for i in 0..5u64 { s.arrive(2, frame(2, i, 900_000 + i * 100, AVCC), 50) }
     s.run(mut q, 50)
-    for i in 5..10u64 { s.arrive(frame(2, i, 900_000 + i * 100, AVCC), 100) }
+    for i in 5..10u64 { s.arrive(2, frame(2, i, 900_000 + i * 100, AVCC), 100) }
     s.run(mut q, 100)
     let asks = wanted(mut s)
     assert asks.len() > 1 && asks[0] is .Decoder { epoch, .. } && epoch == 2
@@ -132,7 +132,7 @@ test "timestamps that jump start it afresh" {
 
 test "it does not decode far ahead" {
     let s = new_screening()?
-    for i in 0..60u64 { s.arrive(frame(1, i, 1000 + i * 20, AVCC), 0) }
+    for i in 0..60u64 { s.arrive(2, frame(1, i, 1000 + i * 20, AVCC), 0) }
     let q = quiet()
     s.run(mut q, 0)
     // The decoder, and then as many frames as may be with it at once.
@@ -148,7 +148,7 @@ test "it does not decode far ahead" {
 test "it ends when all has been shown" {
     let (s, q) = started()?
     let _ = wanted(mut s)
-    s.end("the broadcast ended (code 2)", 100)
+    s.end(2, "the broadcast ended (code 2)", 100)
     for i in 0..5i64 { white(mut s, 1, 1000 + i * 100) }
     s.run(mut q, 300)
     assert s.finished(q, 300) is .None

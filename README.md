@@ -63,7 +63,7 @@ openmoq-publisher --input clip.mp4 --draft 22 --transport raw --paced --loop \
 
 ## In a browser
 
-`web/` has a page that plays a broadcast's picture as text, without sound so far. The player's Blood code runs there as WebAssembly, and `web/page.js` only lends it the browser's WebTransport, video decoder and page. Building it also needs `wasm-ld`, such as from `lld-18`:
+`web/` has a page that plays a broadcast, with the picture as text. A broadcast of sound alone does not play there yet. The player's Blood code runs there as WebAssembly, and `web/page.js` only lends it the browser's WebTransport, decoders, sound and page. Building it also needs `wasm-ld`, such as from `lld-18`:
 
 ```sh
 ./web/build.sh

@@ -1,4 +1,4 @@
-/// Plays the picture of a broadcast on a web page. It does no I/O: it takes objects and decoded
+/// Plays a broadcast's picture on a web page, and its sound with the help of `Hearing`. It does no I/O: it takes objects and decoded
 /// pictures, and says what the browser should decode and what the page should draw. Times are in
 /// milliseconds.
 namespace bloodymoq
@@ -53,7 +53,12 @@ pub struct Screening {
     priv screen: Option<Still>
     /// The columns and rows there are for it.
     priv window: (u64, u64)
+    priv hearing: Option<Hearing>
+    /// Why there is no sound track, if that is so.
+    priv silent: str
     priv heard: i64
+    /// The picture is over, and why.
+    priv picture_over: bool
     /// Since when the broadcast is over, and why.
     priv over: Option<(i64, str)>
     pub stats: Stats
@@ -65,21 +70,64 @@ pub fn Screening.new(c: Catalog, i: u64, track: u64, window: (u64, u64), now: i6
     Screening {
         asks: std.VecDeque.new<Ask>(), name: t.name.clone(), track, codec: (t.codec ?? "").clone(), unpacker: Unpacker.new(c, t)?, timeline: Timeline.new(),
         pacer: bloodymoq.pacer.Pacer.new(BUFFER_MS), epoch: 1, config: .None, decoding: [], broken: 0, pictures: std.VecDeque.new<Still>(),
-        screen: .None, window, heard: now, over: .None, stats: Stats {},
+        screen: .None, window, hearing: .None, silent: "no sound", heard: now, picture_over: false, over: .None, stats: Stats {},
     }
 }
 
-pub fn Screening.next(mut s: Screening) -> Option<Ask> { s.asks.pop_front() }
-
-pub fn Screening.learn(mut s: Screening, properties: [bloodymoq.moqt.Pair], now: i64) {
-    s.heard = now
-    s.unpacker.learn(properties)
+/// Plays this track with the picture.
+pub fn Screening.add_sound(mut s: Screening, c: Catalog, i: u64, track: u64, muted: bool) fails { MediaError } requires i < c.tracks.len() {
+    s.hearing = .Some(Hearing.new(c, i, track, muted)?)
 }
 
-/// Takes an object of the track.
-pub fn Screening.arrive(mut s: Screening, o: bloodymoq.moqt.Object, now: i64) {
+/// Says why there is no sound.
+pub fn Screening.no_sound(mut s: Screening, why: str) { s.silent = "no sound: ${printable(why)}" }
+
+pub fn Screening.next(mut s: Screening) -> Option<Ask> {
+    if s.asks.pop_front() is .Some(a) { return .Some(a) }
+    let Some(taken) = std.mem.take(mut s.hearing) else { return .None }
+    let h = move taken
+    let ask = h.asks.pop_front()
+    s.hearing = .Some(move h)
+    ask
+}
+
+/// What the track with this number in the session is called, if it is one that we play.
+pub fn Screening.name_of(s: Screening, track: u64) -> Option<str> {
+    if track == s.track { return .Some(s.name.clone()) }
+    if s.hearing is .Some(h) && track == h.track { .Some(h.name.clone()) } else { .None }
+}
+
+/// Whether this is the track with the picture, which we cannot do without.
+pub fn Screening.is_picture(s: Screening, track: u64) -> bool { track == s.track }
+
+/// The tracks that a newer catalog no longer has.
+pub fn Screening.left_out(s: Screening, o: bloodymoq.moqt.Object) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if leaves_out(o, s.name) { out.push(s.track) }
+    if s.hearing is .Some(h) && leaves_out(o, h.name) { out.push(h.track) }
+    out
+}
+
+/// Takes what the server said about a whole track.
+pub fn Screening.learn(mut s: Screening, track: u64, properties: [bloodymoq.moqt.Pair], now: i64) {
+    s.heard = now
+    if track == s.track { s.unpacker.learn(properties) } else if std.mem.take(mut s.hearing) is .Some(h) {
+        h.unpacker.learn(properties)
+        s.hearing = .Some(move h)
+    }
+}
+
+/// Takes an object of one of the tracks.
+pub fn Screening.arrive(mut s: Screening, track: u64, o: bloodymoq.moqt.Object, now: i64) {
     s.heard = now
     if o.status != .Normal { return }
+    if track != s.track {
+        if std.mem.take(mut s.hearing) is .Some(h) {
+            s.arrive_sound(mut h, o)
+            s.hearing = .Some(move h)
+        }
+        return
+    }
     let samples = s.unpacker.unpack(o) catch {
         MediaError { .. } => {
             s.stats.damaged += 1
@@ -89,15 +137,82 @@ pub fn Screening.arrive(mut s: Screening, o: bloodymoq.moqt.Object, now: i64) {
     if samples.len() == 0 { return }
     let last = samples[samples.len() - 1].pts
     // Late ones say nothing about how far the broadcast is.
-    if s.timeline.push(Piece { group: o.group, id: o.id, config: s.unpacker.config.clone(), samples }) == .Newest && s.over is .None { s.pacer.video_arrived(last) }
+    if s.timeline.push(Piece { group: o.group, id: o.id, config: s.unpacker.config.clone(), samples }) == .Newest && !s.picture_over { s.pacer.video_arrived(last) }
 }
 
-/// No more will come, apart from what is on its way.
-pub fn Screening.end(mut s: Screening, why: str, now: i64) {
-    if s.over is .Some(_) { return }
+priv fn Screening.arrive_sound(mut s: Screening, mut h: Hearing, o: bloodymoq.moqt.Object) {
+    if h.trouble is .Some(_) { return }
+    let samples = h.unpacker.unpack(o) catch {
+        MediaError { .. } => {
+            s.stats.damaged += 1
+            return
+        }
+    }
+    if samples.len() == 0 { return }
+    let last = samples[samples.len() - 1].pts
+    if h.timeline.push(Piece { group: o.group, id: o.id, config: h.unpacker.config.clone(), samples }) == .Newest && !h.over { s.pacer.audio_arrived(last) }
+}
+
+/// Takes a block of sound from the decoder with this number: all samples of one channel, and then
+/// all of the next.
+pub fn Screening.sound(mut s: Screening, epoch: u32, pts: i64, rate: u32, channels: u32, samples: [f32]) {
+    if std.mem.take(mut s.hearing) is .Some(h) {
+        h.decoded(epoch, pts, rate, channels, samples)
+        s.hearing = .Some(move h)
+    }
+}
+
+/// The sound's decoder with this number broke down.
+pub fn Screening.deaf(mut s: Screening, epoch: u32, why: str) {
+    if std.mem.take(mut s.hearing) is .Some(h) {
+        h.broke(epoch, why)
+        s.hearing = .Some(move h)
+    }
+}
+
+/// There will be no sound after all.
+pub fn Screening.refuse_sound(mut s: Screening, why: str, now: i64) {
+    let Some(taken) = std.mem.take(mut s.hearing) else { return }
+    let h = move taken
+    let track = h.track
+    h.give_up(why)
+    s.hearing = .Some(move h)
+    s.end(track, why, now)
+}
+
+/// Takes what the sound card's clock says, if there is a card that plays.
+pub fn Screening.tune(mut s: Screening, clock: Option<Clock>, now: i64) {
+    if std.mem.take(mut s.hearing) is .Some(h) {
+        h.tune(clock, now)
+        s.hearing = .Some(move h)
+    }
+}
+
+/// The page sees to the silence. This is only so that we can say so.
+pub fn Screening.mute(mut s: Screening, muted: bool) {
+    if std.mem.take(mut s.hearing) is .Some(h) {
+        h.muted = muted
+        s.hearing = .Some(move h)
+    }
+}
+
+pub fn Screening.sound_line(s: Screening) -> str { if s.hearing is .Some(h) { h.line() } else { s.silent.clone() } }
+
+/// No more of a track will come, apart from what is on its way. When that goes for all, so it does
+/// for the broadcast.
+pub fn Screening.end(mut s: Screening, track: u64, why: str, now: i64) {
+    if track == s.track { s.picture_over = true } else if std.mem.take(mut s.hearing) is .Some(h) {
+        h.over = true
+        s.hearing = .Some(move h)
+        s.pacer.audio_over()
+    }
+    if s.over is .Some(_) || !s.picture_over || s.is_sounding() { return }
     s.over = .Some((now, why.clone()))
     s.pacer.finish()
 }
+
+/// Whether sound is still coming.
+priv fn Screening.is_sounding(s: Screening) -> bool { if s.hearing is .Some(h) { !h.over } else { false } }
 
 /// Takes a picture from the decoder with this number.
 pub fn Screening.picture(mut s: Screening, epoch: u32, pts: i64, r: Raster, pixels: [u8]) {
@@ -171,7 +286,21 @@ pub fn Screening.run(mut s: Screening, mut session: bloodymoq.moqt.Session, now:
             s.stats.dropped += s.pictures.len()
             s.pictures.clear()
             s.start_afresh()
+            if std.mem.take(mut s.hearing) is .Some(h) {
+                let _ = h.timeline.jump()
+                h.start_afresh()
+                s.hearing = .Some(move h)
+            }
         }
+    }
+    if std.mem.take(mut s.hearing) is .Some(h) {
+        let sounding = !h.over
+        h.run(mut session, mut s.pacer, now)
+        // It may have found out that there is no use.
+        if h.trouble is .Some(_) { s.pacer.audio_over() }
+        let gave_up = sounding && h.over
+        s.hearing = .Some(move h)
+        if gave_up && s.picture_over { s.end(s.track, "the broadcast ended", now) }
     }
     s.present(now)
     s.decode(mut session, now)
@@ -203,7 +332,7 @@ priv fn Screening.draw(mut s: Screening) {
         text.push_bytes(line)
     }
     let state = if s.pacer.is_running() { "${p.width}x${p.height}" } else { "waiting" }
-    let below = "$state  ${s.stats.shown} shown, ${s.stats.dropped + s.timeline.dropped} dropped, ${s.stats.given_up} cut, ${s.stats.stalls} stalls"
+    let below = "$state  ${s.stats.shown} shown, ${s.stats.dropped + s.timeline.dropped} dropped, ${s.stats.given_up} cut, ${s.stats.stalls} stalls  ${s.sound_line()}"
     s.asks.push_back(Ask.Draw { text: std.text.from_utf8_lossy(text), below })
 }
 
@@ -256,6 +385,10 @@ pub fn Screening.finished(s: Screening, session: bloodymoq.moqt.Session, now: i6
     let waited = now - since
     if waited > STRAGGLING_MS + PATIENCE_MS { return .Some(why.clone()) }
     if waited < LOOK || waited <= STRAGGLING_MS && (session.unfinished(s.track).len() > 0 || s.decoding.len() > 0) { return .None }
+    if s.hearing is .Some(h) {
+        if waited <= STRAGGLING_MS && session.unfinished(h.track).len() > 0 { return .None }
+        if s.pacer.is_running() && !h.is_done(s.pacer.position(now)) { return .None }
+    }
     if s.pacer.is_running() && (s.timeline.waiting() > 0 || s.pictures.len() > 0) { return .None }
     .Some(why.clone())
 }

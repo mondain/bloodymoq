@@ -1,12 +1,17 @@
-// Lends the browser's WebTransport, video decoder and page to the player, which is Blood: see src/web.blood.
+// Lends the browser's WebTransport, decoders, sound and page to the player, which is Blood: see src/web.blood.
 // Nothing is decided here.
 
 const form = document.getElementById('form');
 const status = document.getElementById('status');
 const tracks = document.getElementById('tracks');
 const stop = document.getElementById('stop');
+const mute = document.getElementById('mute');
 const picture = document.getElementById('picture');
 const below = document.getElementById('below');
+
+/** The sound card, and what sets how loud it is. They come with the first click, as browsers want. */
+let card = null;
+let volume = null;
 
 /** What each visit has open, by the player's handle for it. */
 const visits = new Map();
@@ -23,14 +28,15 @@ function say(what, bad) {
 function call(name, ...args) {
   const lent = [];
   const flat = args.flatMap((a) => {
-    const bytes = typeof a === 'string' ? new TextEncoder().encode(a) : a;
-    if (!(bytes instanceof Uint8Array)) return [a];
-    if (bytes.length === 0) return [0, 0];
+    if (typeof a !== 'string' && !ArrayBuffer.isView(a)) return [a];
+    const given = typeof a === 'string' ? new TextEncoder().encode(a) : a;
+    if (given.length === 0) return [0, 0];
+    const bytes = new Uint8Array(given.buffer, given.byteOffset, given.byteLength);
     const at = wasm.blood_alloc(bytes.length, 16) >>> 0;
     if (at === 0) throw new Error('out of memory');
     new Uint8Array(wasm.memory.buffer).set(bytes, at);
     lent.push([at, bytes.length]);
-    return [at, bytes.length];
+    return [at, given.length];
   });
   let result;
   try {
@@ -54,9 +60,15 @@ function forget(visit) {
   const v = visits.get(visit);
   if (!v) return;
   clearTimeout(v.timer);
-  if (v.decoder && v.decoder.state !== 'closed') v.decoder.close();
+  close(v.decoder);
+  close(v.ear);
+  page.bw_hush(visit);
   visits.delete(visit);
   stop.disabled = visits.size === 0;
+}
+
+function close(decoder) {
+  if (decoder && decoder.state !== 'closed') decoder.close();
 }
 
 /** Passes on all that comes on a stream. */
@@ -184,6 +196,39 @@ function newDecoder(visit, epoch) {
   return Object.assign(decoder, { epoch, broke });
 }
 
+function newEar(visit, epoch) {
+  const broke = (e) => tell(visit, 'bw_deaf', epoch, e?.message ?? String(e));
+  const decoder = new AudioDecoder({
+    output(data) {
+      const { numberOfFrames: frames, numberOfChannels: channels, sampleRate, timestamp } = data;
+      const samples = new Float32Array(frames * channels);
+      try {
+        for (let i = 0; i < channels; i++) data.copyTo(samples.subarray(i * frames, (i + 1) * frames), { planeIndex: i, format: 'f32-planar' });
+      } catch (e) {
+        broke(e);
+        return;
+      } finally {
+        data.close();
+      }
+      tell(visit, 'bw_sound', epoch, Math.round(timestamp / 1000), sampleRate, channels, samples);
+    },
+    error: broke,
+  });
+  return Object.assign(decoder, { epoch, broke });
+}
+
+/** Gets the sound card going. Browsers allow that only for a click. */
+function openCard() {
+  try {
+    if (!card) {
+      card = new AudioContext({ sampleRate: 48000 });
+      volume = card.createGain();
+      volume.connect(card.destination);
+    }
+    card.resume().catch(() => {});
+  } catch {} // Then `bw_clock` says that there is none.
+}
+
 /** How many characters the picture has room for. */
 function room() {
   const ruler = document.createElement('span');
@@ -199,7 +244,7 @@ function room() {
 const page = {
   bw_now: () => performance.now(),
   bw_connect(visit, url, urlLen, protocol, protocolLen) {
-    visits.set(visit, { transport: null, decoder: null, readers: new Map(), writers: new Map(), timer: 0 });
+    visits.set(visit, { transport: null, decoder: null, ear: null, playing: new Set(), readers: new Map(), writers: new Map(), timer: 0 });
     stop.disabled = false;
     const to = [text(url, urlLen), text(protocol, protocolLen)];
     // Later, because this must not call back before it returns.
@@ -246,7 +291,7 @@ const page = {
     if (configLen > 0) settings.description = copy(config, configLen);
     try {
       if (v.decoder?.epoch !== epoch) {
-        if (v.decoder && v.decoder.state !== 'closed') v.decoder.close();
+        close(v.decoder);
         v.decoder = null;
         v.decoder = newDecoder(visit, epoch);
       }
@@ -263,6 +308,52 @@ const page = {
     } catch (e) {
       queueMicrotask(() => d.broke(e));
     }
+  },
+  bw_clock: () => (card?.state === 'running' ? card.currentTime : -1),
+  bw_delay: () => card?.outputLatency || card?.baseLatency || 0,
+  bw_listen(visit, epoch, rate, channels, config, configLen) {
+    const v = visits.get(visit);
+    if (!v) return;
+    try {
+      if (v.ear?.epoch !== epoch) {
+        close(v.ear);
+        v.ear = null;
+        v.ear = newEar(visit, epoch);
+      }
+      v.ear.configure({ codec: 'mp4a.40.2', sampleRate: rate, numberOfChannels: channels, description: copy(config, configLen) });
+    } catch (e) {
+      queueMicrotask(() => tell(visit, 'bw_deaf', epoch, e.message));
+    }
+  },
+  bw_hear(visit, pts, at, n) {
+    const d = visits.get(visit)?.ear;
+    if (!d || d.state !== 'configured') return; // It broke, and has said so.
+    try {
+      d.decode(new EncodedAudioChunk({ type: 'key', timestamp: pts * 1000, data: copy(at, n) }));
+    } catch (e) {
+      queueMicrotask(() => d.broke(e));
+    }
+  },
+  bw_play(visit, when, rate, channels, at, n) {
+    const v = visits.get(visit);
+    if (!v || !card) return;
+    const frames = n / channels;
+    const buffer = card.createBuffer(channels, frames, rate);
+    for (let i = 0; i < channels; i++) buffer.copyToChannel(new Float32Array(wasm.memory.buffer, (at >>> 0) + i * frames * 4, frames), i);
+    const block = new AudioBufferSourceNode(card, { buffer });
+    block.connect(volume);
+    block.onended = () => v.playing.delete(block);
+    v.playing.add(block);
+    block.start(when);
+  },
+  bw_hush(visit) {
+    const v = visits.get(visit);
+    if (!v) return;
+    for (const block of v.playing) block.stop();
+    v.playing.clear();
+  },
+  bw_mute_all(on) {
+    if (volume) volume.gain.value = on ? 0 : 1;
   },
   bw_draw(at, n, belowAt, belowLen) {
     picture.textContent = text(at, n);
@@ -285,11 +376,16 @@ form.addEventListener('submit', (event) => {
   history.replaceState(null, '', `?${new URLSearchParams({ url, broadcast })}`);
   for (const visit of visits.keys()) tell(visit, 'bw_quit');
   for (const part of [tracks, picture, below]) part.replaceChildren();
-  call('bw_start', url, broadcast, ...room());
+  openCard();
+  call('bw_start', url, broadcast, ...room(), mute.checked ? 1 : 0);
 });
 
 stop.addEventListener('click', () => {
   for (const visit of visits.keys()) tell(visit, 'bw_quit');
+});
+
+mute.addEventListener('change', () => {
+  for (const visit of visits.keys()) tell(visit, 'bw_mute', mute.checked ? 1 : 0);
 });
 
 addEventListener('resize', () => {

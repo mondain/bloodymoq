@@ -84,14 +84,15 @@ fn with_catalog(text: str) -> Visit {
     l
 }
 
-test "the catalog's tracks are listed, and the picture is asked for" {
+test "the catalog's tracks are listed, and the picture and sound are asked for" {
     let l = with_catalog(TWO)
     let asks = asked(mut l)
-    assert asks.len() == 4
+    assert asks.len() == 5
     assert asks[0] == .Say { text: "live/x has 2 tracks", bad: false }
     assert asks[1] == .Track { text: "v: video, avc1.64001E, 640x360, loc" }
     assert asks[2] == .Track { text: "a: audio, mp4a.40.2, loc" }
     assert asks[3] is .Open { id, both_ways, .. } && id == 4 && both_ways
+    assert asks[4] is .Open { id, both_ways, .. } && id == 8 && both_ways
     assert !l.is_over()
 }
 
@@ -112,6 +113,13 @@ test "a picture that the server refuses is the end" {
     l.reset(4, 9, 0)
     let then = asked(mut l)
     assert then.len() == 2 && then[1] == .Say { text: "the server refused v (code 9): the server cancelled it", bad: true }
+}
+
+test "sound that the server refuses is not the end" {
+    let l = with_catalog(TWO)
+    let _ = asked(mut l)
+    l.reset(8, 9, 0)
+    assert asked(mut l).len() == 0 && !l.is_over()
 }
 
 test "the user may leave" {

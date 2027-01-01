@@ -13,6 +13,8 @@ h1 { font-size: 1.25rem; }
 label { display: block; margin: 1rem 0; }
 input, button { box-sizing: border-box; font: inherit; color: inherit; background: #152015; border: 1px solid #5f8f5f; padding: .5rem .75rem; }
 input { display: block; width: 100%; margin-top: .25rem; }
+.mute { display: inline-block; margin: 0 0 0 .5rem; }
+.mute input { display: inline-block; width: auto; margin: 0; }
 button { cursor: pointer; }
 button:disabled { opacity: .5; cursor: default; }
 /* A character is half as wide as its line is high, which the player counts on. */
@@ -26,12 +28,13 @@ button:disabled { opacity: .5; cursor: default; }
 <body>
 <main>
 <h1>bloodymoq</h1>
-<p>Plays the picture of a live Media over QUIC broadcast as text. There is no sound yet.</p>
+<p>Plays a live Media over QUIC broadcast, with the picture as text.</p>
 <form id="form">
 <label>Relay <input name="url" type="url" required placeholder="https://host:4433/moq" autocomplete="url"></label>
 <label>Broadcast <input name="broadcast" required placeholder="live/stream1" autocapitalize="off" spellcheck="false"></label>
 <button>Play</button>
 <button id="stop" type="button" disabled>Stop</button>
+<label class="mute"><input id="mute" type="checkbox"> Mute</label>
 </form>
 <p id="status" role="status"></p>
 <ul id="tracks"></ul>
